@@ -435,11 +435,18 @@ def _solve_step_pose(
     frame_next: int,
     fb_threshold_px: float = 0.85,
     ransac_reproj_px: float = 1.8,
+    override_prev_pose: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    track_mode: str = "object",
 ) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray], int, str]:
     """Compute next-frame (R_next, t_next) using Feature-Guided LK Flow + RANSAC + Robust LM."""
     img_h, img_w = gray_prev.shape[:2]
 
     cmds.currentTime(frame_prev, edit=True)
+    # Apply explicit chained pose AFTER currentTime so old Maya animation curves never overwrite it!
+    if override_prev_pose is not None:
+        camera_utils.apply_cv_pose(
+            mesh_transform, camera_transform, override_prev_pose[0], override_prev_pose[1], track_mode=track_mode
+        )
     K_prev = get_image_plate_intrinsics(camera_transform, img_w, img_h)
     R_prev, t_prev = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
@@ -528,14 +535,22 @@ def track_step(
     gray_next: np.ndarray,
     frame_prev: int,
     frame_next: int,
+    track_mode: str = "object",
 ) -> Tuple[bool, int, str]:
     ok, R_next, t_next, n_inliers, msg = _solve_step_pose(
         mesh_transform, camera_transform, gray_prev, gray_next, frame_prev, frame_next
     )
     if not ok or R_next is None or t_next is None:
         return False, n_inliers, msg
-    camera_utils.apply_cv_pose_to_mesh(mesh_transform, camera_transform, R_next, t_next)
-    cmds.setKeyframe(mesh_transform, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+    animated_node = camera_utils.apply_cv_pose(
+        mesh_transform, camera_transform, R_next, t_next, track_mode=track_mode
+    )
+    attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
+    cmds.setKeyframe(animated_node, attribute=attrs)
+    try:
+        cmds.keyframe(animated_node, attribute=attrs, time=(frame_next, frame_next), edit=True, tickDrawSpecial=False)
+    except Exception:
+        pass
     return True, n_inliers, msg
 
 
@@ -561,8 +576,10 @@ def track_range(
     if len(frames) < 2:
         return False, "Need at least 2 frames to track."
 
+    mode = state.track_mode
+    target_node = state.active_target_node()
     cmds.currentTime(start_frame, edit=True)
-    cmds.setKeyframe(mesh, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+    cmds.setKeyframe(target_node, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
 
     prev_path = resolve_image_path_for_frame(img_plane, frames[0])
     if not prev_path:
@@ -592,7 +609,7 @@ def track_range(
             if gray_next is None:
                 return False, f"Stopped: failed to read image {next_path}."
 
-            ok, _inliers, msg = track_step(mesh, cam, gray_prev, gray_next, f_prev, f_next)
+            ok, _inliers, msg = track_step(mesh, cam, gray_prev, gray_next, f_prev, f_next, track_mode=mode)
             state.last_status = msg
             if progress_cb:
                 progress_cb(i + 1, total_steps, msg)
@@ -669,48 +686,50 @@ def refine_between_pin_keyframes(
                     return False, f"Failed to read image {p}."
                 grays[f] = g
 
-            # 1. Forward pass: f_start -> f_end - 1
+            # 1. Forward pass: f_start -> f_end - 1 (explicitly chaining prev pose so old keys never overwrite)
+            mode = state.track_mode
             fwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_start: pinned_poses[f_start]}
-            cmds.currentTime(f_start, edit=True)
-            camera_utils.apply_cv_pose_to_mesh(mesh, cam, *pinned_poses[f_start])
             for f in range(f_start, f_end - 1):
                 if state.cancel_tracking:
                     return True, "Refine cancelled."
-                ok, R_n, t_n, _inl, msg = _solve_step_pose(mesh, cam, grays[f], grays[f + 1], f, f + 1)
+                ok, R_n, t_n, _inl, msg = _solve_step_pose(
+                    mesh, cam, grays[f], grays[f + 1], f, f + 1,
+                    override_prev_pose=fwd_poses[f], track_mode=mode,
+                )
                 if not ok or R_n is None or t_n is None:
                     return False, f"Forward refine failed at {f}->{f+1}: {msg}"
-                camera_utils.apply_cv_pose_to_mesh(mesh, cam, R_n, t_n)
                 fwd_poses[f + 1] = (R_n, t_n)
                 done_ops += 1
                 if progress_cb:
                     progress_cb(done_ops, max(1, total_ops), f"[Refine Fwd] {msg}")
 
-            # 2. Backward pass: f_end -> f_start + 1
+            # 2. Backward pass: f_end -> f_start + 1 (explicitly chaining prev pose)
             bwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_end: pinned_poses[f_end]}
-            cmds.currentTime(f_end, edit=True)
-            camera_utils.apply_cv_pose_to_mesh(mesh, cam, *pinned_poses[f_end])
             for f in range(f_end, f_start + 1, -1):
                 if state.cancel_tracking:
                     return True, "Refine cancelled."
-                ok, R_n, t_n, _inl, msg = _solve_step_pose(mesh, cam, grays[f], grays[f - 1], f, f - 1)
+                ok, R_n, t_n, _inl, msg = _solve_step_pose(
+                    mesh, cam, grays[f], grays[f - 1], f, f - 1,
+                    override_prev_pose=bwd_poses[f], track_mode=mode,
+                )
                 if not ok or R_n is None or t_n is None:
                     return False, f"Backward refine failed at {f}->{f-1}: {msg}"
-                camera_utils.apply_cv_pose_to_mesh(mesh, cam, R_n, t_n)
                 bwd_poses[f - 1] = (R_n, t_n)
                 done_ops += 1
                 if progress_cb:
                     progress_cb(done_ops, max(1, total_ops), f"[Refine Bwd] {msg}")
 
             # 3. Smoothly blend Forward & Backward poses with Quaternion SLERP
+            attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
             for f in range(f_start, f_end + 1):
                 cmds.currentTime(f, edit=True)
+                is_pin = (f == f_start or f == f_end)
                 if f == f_start:
                     R_blend, t_blend = pinned_poses[f_start]
                 elif f == f_end:
                     R_blend, t_blend = pinned_poses[f_end]
                 else:
                     alpha = float(f - f_start) / float(span)
-                    # Smoothstep weight (0 at f_start, 1 at f_end)
                     w = alpha * alpha * (3.0 - 2.0 * alpha)
                     R_f, t_f = fwd_poses[f]
                     R_b, t_b = bwd_poses[f]
@@ -719,8 +738,19 @@ def refine_between_pin_keyframes(
                     slerp = Slerp([0.0, 1.0], Rotation.from_matrix([R_f, R_b]))
                     R_blend = slerp([w]).as_matrix()[0]
 
-                camera_utils.apply_cv_pose_to_mesh(mesh, cam, R_blend, t_blend)
-                cmds.setKeyframe(mesh, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+                animated_node = camera_utils.apply_cv_pose(mesh, cam, R_blend, t_blend, track_mode=mode)
+                cmds.setKeyframe(animated_node, attribute=attrs)
+                # Mark Pin Keyframes as special yellow/gold ticks on Maya's Time Slider!
+                try:
+                    cmds.keyframe(animated_node, attribute=attrs, time=(f, f), edit=True, tickDrawSpecial=is_pin)
+                except Exception:
+                    pass
+
+            # Light 3-frame de-jitter pass inside the refined segment while keeping Pin Keyframes exact
+            if span >= 5:
+                smooth_mesh_animation(
+                    state.active_target_node(), f_start, f_end, window=3, preserve_pinned_frames=True
+                )
     finally:
         state.tracking_active = False
         state.cancel_tracking = False

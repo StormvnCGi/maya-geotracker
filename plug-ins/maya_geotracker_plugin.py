@@ -24,8 +24,12 @@ for _p in (_ROOT_DIR, _VENDOR_DIR):
     if _p and os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
-from maya_geotracker.state import GeoTrackerState
+import maya_geotracker.state as _state_mod
 from maya_geotracker import camera_utils, pnp_solver
+
+
+def _get_state():
+    return _state_mod.GeoTrackerState.instance()
 
 
 def maya_useNewAPI():
@@ -88,7 +92,7 @@ class GeoTrackerOverlayDrawOverride(omr2.MPxDrawOverride):
         data = oldData if isinstance(oldData, _OverlayUserData) else _OverlayUserData()
         data.pins_draw = []
 
-        state = GeoTrackerState.instance()
+        state = _get_state()
         if not state.pins or not state.mesh_transform or not state.camera_transform:
             return data
 
@@ -249,7 +253,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
         self._dragging_pin_id = None
 
     def toolOnSetup(self, event):
-        state = GeoTrackerState.instance()
+        state = _get_state()
         state.tool_active = True
         self.setTitleString("GeoTracker Pin Tool")
         self.setHelpString("LMB: Place or Drag Pin | Shift+LMB: Delete Pin | Alt+Drag: Orbit Camera")
@@ -259,7 +263,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
         state.notify()
 
     def toolOffCleanup(self):
-        state = GeoTrackerState.instance()
+        state = _get_state()
         state.tool_active = False
         state.active_pin_id = None
         state.hover_pin_id = None
@@ -268,7 +272,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
         state.notify()
 
     def _find_nearest_pin(self, vp_x, vp_y, K, height):
-        state = GeoTrackerState.instance()
+        state = _get_state()
         cur_f = state.current_frame()
         best_id = None
         best_dist = self.PICK_RADIUS_PX
@@ -291,7 +295,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
 
     def _snapshot_riding_pins_to_frame(self, K, height):
         """Pin all currently unpinned 3D pins at their current projected viewport positions on this frame."""
-        state = GeoTrackerState.instance()
+        state = _get_state()
         cur_f = state.current_frame()
         for pin in state.pins:
             if state.get_target(pin.pin_id, cur_f) is None:
@@ -303,7 +307,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
                     state.set_target(pin.pin_id, rx, ry, cur_f)
 
     def _sync_camera_from_view(self, view):
-        state = GeoTrackerState.instance()
+        state = _get_state()
         if not state.camera_transform:
             cam_dag = view.getCamera()
             cam_dag.pop()  # transform
@@ -314,7 +318,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
             if event.mouseButton() != omui2.MEvent.kLeftMouse:
                 return
 
-            state = GeoTrackerState.instance()
+            state = _get_state()
             if not state.mesh_transform or not cmds.objExists(state.mesh_transform):
                 state.last_status = "Select a Target Mesh in GeoTracker UI first."
                 state.notify()
@@ -360,15 +364,15 @@ class GeoTrackerPinContext(omui2.MPxContext):
             view.refresh(False, True)
         except Exception as exc:
             om2.MGlobal.displayError(f"GeoTracker doPress error: {exc}")
-            GeoTrackerState.instance().last_status = f"Pin error: {exc}"
-            GeoTrackerState.instance().notify()
+            _get_state().last_status = f"Pin error: {exc}"
+            _get_state().notify()
 
     def doDrag(self, event, drawMgr, context):
         try:
             if self._dragging_pin_id is None:
                 return
 
-            state = GeoTrackerState.instance()
+            state = _get_state()
             pin = state.get_pin(self._dragging_pin_id)
             if pin is None:
                 return
@@ -393,9 +397,10 @@ class GeoTrackerPinContext(omui2.MPxContext):
         try:
             if self._dragging_pin_id is None:
                 return
-            state = GeoTrackerState.instance()
+            state = _get_state()
             if state.auto_solve and state.pins:
                 pnp_solver.solve_current_state()
+            state.save_to_scene()
             self._dragging_pin_id = None
             omui2.M3dView.active3dView().refresh(False, True)
         except Exception as exc:
@@ -404,7 +409,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
 
     def doPtrMoved(self, event, drawMgr, context):
         try:
-            state = GeoTrackerState.instance()
+            state = _get_state()
             if not state.pins or not state.mesh_transform or not state.camera_transform:
                 return
             view = omui2.M3dView.active3dView()

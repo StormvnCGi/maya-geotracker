@@ -1,10 +1,14 @@
-"""PySide6 UI Window for Maya GeoTracker (Maya 2026)."""
+"""PySide6 / PySide2 UI Window for Maya GeoTracker (Maya 2022 - 2026)."""
 
 import os
 from typing import Optional
 
-from PySide6 import QtCore, QtWidgets
-from shiboken6 import wrapInstance
+try:
+    from PySide6 import QtCore, QtWidgets
+    from shiboken6 import wrapInstance
+except ImportError:
+    from PySide2 import QtCore, QtWidgets
+    from shiboken2 import wrapInstance
 
 import maya.cmds as cmds
 import maya.OpenMayaUI as omui
@@ -26,24 +30,27 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.2"
+    WINDOW_TITLE = "Maya GeoTracker v0.4"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(430)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
         self.state = GeoTrackerState.instance()
         self._time_job_id: Optional[int] = None
+        self._scene_job_id: Optional[int] = None
 
         self._build_ui()
         self._connect_signals()
 
         self.state.add_listener(self._refresh_ui)
+        if not self.state.pins:
+            self.state.load_from_scene()
         self._populate_cameras()
         self._sync_timeline_range()
-        self._install_time_script_job()
+        self._install_script_jobs()
         self._refresh_ui()
 
     def _build_ui(self):
@@ -56,31 +63,41 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         setup_layout = QtWidgets.QGridLayout(setup_grp)
         setup_layout.setSpacing(6)
 
-        self.load_plate_btn = QtWidgets.QPushButton("Load Footage Sequence & Auto-Create Camera...")
+        self.load_plate_btn = QtWidgets.QPushButton("Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...")
         self.load_plate_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
         self.load_plate_btn.setMinimumHeight(28)
         setup_layout.addWidget(self.load_plate_btn, 0, 0, 1, 3)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Camera:"), 1, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Track Mode:"), 1, 0)
+        mode_row = QtWidgets.QHBoxLayout()
+        self.mode_obj_rb = QtWidgets.QRadioButton("Track Object (Move Mesh)")
+        self.mode_cam_rb = QtWidgets.QRadioButton("Track Camera (Move Cam)")
+        self.mode_obj_rb.setChecked(self.state.track_mode != "camera")
+        self.mode_cam_rb.setChecked(self.state.track_mode == "camera")
+        mode_row.addWidget(self.mode_obj_rb)
+        mode_row.addWidget(self.mode_cam_rb)
+        setup_layout.addLayout(mode_row, 1, 1, 1, 2)
+
+        setup_layout.addWidget(QtWidgets.QLabel("Camera:"), 2, 0)
         self.cam_combo = QtWidgets.QComboBox()
         self.active_cam_btn = QtWidgets.QPushButton("Active View")
-        setup_layout.addWidget(self.cam_combo, 1, 1)
-        setup_layout.addWidget(self.active_cam_btn, 1, 2)
+        setup_layout.addWidget(self.cam_combo, 2, 1)
+        setup_layout.addWidget(self.active_cam_btn, 2, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Target Mesh:"), 2, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Target Mesh:"), 3, 0)
         self.mesh_edit = QtWidgets.QLineEdit()
         self.mesh_edit.setReadOnly(True)
         self.mesh_edit.setPlaceholderText("Pick mesh or create a preset below...")
         self.pick_mesh_btn = QtWidgets.QPushButton("From Selection")
-        setup_layout.addWidget(self.mesh_edit, 2, 1)
-        setup_layout.addWidget(self.pick_mesh_btn, 2, 2)
+        setup_layout.addWidget(self.mesh_edit, 3, 1)
+        setup_layout.addWidget(self.pick_mesh_btn, 3, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Quick Preset:"), 3, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Quick Preset:"), 4, 0)
         self.preset_combo = QtWidgets.QComboBox()
         self.preset_combo.addItems(mesh_presets.PRESET_NAMES)
         self.create_preset_btn = QtWidgets.QPushButton("Create Mesh")
-        setup_layout.addWidget(self.preset_combo, 3, 1)
-        setup_layout.addWidget(self.create_preset_btn, 3, 2)
+        setup_layout.addWidget(self.preset_combo, 4, 1)
+        setup_layout.addWidget(self.create_preset_btn, 4, 2)
 
         root.addWidget(setup_grp)
 
@@ -152,6 +169,23 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         solve_row.addWidget(self.solve_btn)
         solve_row.addWidget(self.keyframe_btn)
         pin_layout.addLayout(solve_row)
+
+        # Visual Pin Keyframes bar (clickable frame pills so you always see which frames are pinned!)
+        keys_bar_row = QtWidgets.QHBoxLayout()
+        keys_bar_row.addWidget(QtWidgets.QLabel("Pinned Frames:"))
+        self.pin_keys_scroll = QtWidgets.QScrollArea()
+        self.pin_keys_scroll.setWidgetResizable(True)
+        self.pin_keys_scroll.setFixedHeight(32)
+        self.pin_keys_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.pin_keys_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.pin_keys_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.pin_keys_container = QtWidgets.QWidget()
+        self.pin_keys_layout = QtWidgets.QHBoxLayout(self.pin_keys_container)
+        self.pin_keys_layout.setContentsMargins(0, 0, 0, 0)
+        self.pin_keys_layout.setSpacing(4)
+        self.pin_keys_scroll.setWidget(self.pin_keys_container)
+        keys_bar_row.addWidget(self.pin_keys_scroll, 1)
+        pin_layout.addLayout(keys_bar_row)
 
         self.pins_table = QtWidgets.QTableWidget(0, 4)
         self.pins_table.setHorizontalHeaderLabels(["Pin", "Local 3D", "Err (px)", ""])
@@ -247,6 +281,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     def _connect_signals(self):
         self.pick_mesh_btn.clicked.connect(self._on_pick_mesh)
         self.create_preset_btn.clicked.connect(self._on_create_preset)
+        self.mode_obj_rb.toggled.connect(self._on_track_mode_changed)
         self.active_cam_btn.clicked.connect(self._on_pick_active_cam)
         self.cam_combo.currentTextChanged.connect(self._on_camera_changed)
         self.load_plate_btn.clicked.connect(self._on_load_image_plane)
@@ -277,7 +312,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.refine_btn.clicked.connect(self._on_refine_between_pins)
         self.smooth_btn.clicked.connect(self._on_smooth_track)
 
-    def _install_time_script_job(self):
+    def _install_script_jobs(self):
         try:
             self._time_job_id = cmds.scriptJob(
                 event=["timeChanged", self._on_time_changed],
@@ -285,6 +320,30 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             )
         except Exception:
             self._time_job_id = None
+        try:
+            self._scene_job_id = cmds.scriptJob(
+                event=["SceneOpened", self._on_scene_opened],
+                protected=True,
+            )
+        except Exception:
+            self._scene_job_id = None
+
+    def _on_scene_opened(self):
+        if not self.state.load_from_scene():
+            self.state.pins.clear()
+            self.state.targets_by_frame.clear()
+            self.state.mesh_transform = ""
+            self.state.camera_transform = ""
+        self._populate_cameras()
+        self._sync_timeline_range()
+        self._refresh_ui()
+
+    def _on_track_mode_changed(self, is_object_mode: bool):
+        self.state.track_mode = "object" if is_object_mode else "camera"
+        self.state.save_to_scene()
+        mode_label = "Track Object (Move Mesh)" if is_object_mode else "Track Camera (Move Camera)"
+        self.state.last_status = f"Mode switched to: {mode_label}"
+        self.state.notify()
 
     def _on_time_changed(self):
         self.state.active_pin_id = None
@@ -367,14 +426,39 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     def _on_load_image_plane(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
-            "Select Footage Frame or Image Sequence",
+            "Select Video (.mp4/.mov) or Image Sequence Frame",
             "",
-            "Images (*.png *.jpg *.jpeg *.tif *.tiff *.exr *.tga);;All Files (*.*)",
+            "Footage (*.mp4 *.mov *.avi *.mkv *.png *.jpg *.jpeg *.tif *.tiff *.exr *.tga);;All Files (*.*)",
         )
         if not file_path:
             return
-        cam_xform, min_f, max_f, img_w, img_h = camera_utils.create_camera_from_footage(file_path)
+
+        is_vid = camera_utils.is_video_file(file_path)
+        if is_vid:
+            self.track_progress.setVisible(True)
+            self.track_progress.setValue(0)
+
+        def on_extract_progress(idx: int, total: int, msg: str):
+            pct = int(round(100.0 * idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        try:
+            cam_xform, min_f, max_f, img_w, img_h = camera_utils.create_camera_from_footage(
+                file_path, progress_cb=on_extract_progress if is_vid else None
+            )
+        except Exception as exc:
+            self.track_progress.setVisible(False)
+            self.state.last_status = f"Failed to load footage: {exc}"
+            self.state.notify()
+            return
+        finally:
+            if is_vid:
+                self.track_progress.setVisible(False)
+
         self.state.camera_transform = cam_xform
+        self.state.save_to_scene()
         self._populate_cameras()
         self.cam_combo.setCurrentText(cam_xform)
         self.start_frame_spin.setValue(min_f)
@@ -449,14 +533,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._refresh_viewport()
 
     def _on_keyframe_mesh(self):
-        mesh = self.state.mesh_transform
-        if not mesh or not cmds.objExists(mesh):
-            self.state.last_status = "No valid Target Mesh to keyframe."
+        target = self.state.active_target_node()
+        if not target or not cmds.objExists(target):
+            self.state.last_status = "No valid target node to keyframe."
             self.state.notify()
             return
-        cmds.setKeyframe(mesh, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+        cmds.setKeyframe(target, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
         frame = self.state.current_frame()
-        self.state.last_status = f"Keyframed {mesh} (T/R) at frame {frame}."
+        self.state.last_status = f"Keyframed {target} (T/R) at frame {frame}."
         self.state.notify()
 
     def _on_clear_frame_pins(self):
@@ -540,7 +624,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def _on_smooth_track(self):
         ok, msg = tracker.smooth_mesh_animation(
-            self.state.mesh_transform,
+            self.state.active_target_node(),
             self.start_frame_spin.value(),
             self.end_frame_spin.value(),
             window=self.smooth_win_spin.value(),
@@ -558,6 +642,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def _refresh_ui(self):
         self.mesh_edit.setText(self.state.mesh_transform)
+
+        self.mode_obj_rb.blockSignals(True)
+        self.mode_cam_rb.blockSignals(True)
+        self.mode_obj_rb.setChecked(self.state.track_mode != "camera")
+        self.mode_cam_rb.setChecked(self.state.track_mode == "camera")
+        self.mode_obj_rb.blockSignals(False)
+        self.mode_cam_rb.blockSignals(False)
+        self.keyframe_btn.setText("Keyframe Cam" if self.state.track_mode == "camera" else "Keyframe Mesh")
 
         self.toggle_tool_btn.blockSignals(True)
         self.toggle_tool_btn.setChecked(self.state.tool_active)
@@ -595,6 +687,33 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.pins_table.setCellWidget(row, 3, del_btn)
 
         pinned_frames = self.state.get_pinned_frames()
+        # Rebuild clickable Pin Keyframes bar
+        while self.pin_keys_layout.count():
+            child = self.pin_keys_layout.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        if pinned_frames:
+            for pf in pinned_frames:
+                btn = QtWidgets.QPushButton(f"F{pf}")
+                btn.setFixedHeight(22)
+                btn.setMinimumWidth(38)
+                if pf == cur_f:
+                    btn.setStyleSheet(
+                        "background-color: #d4a017; color: #111111; font-weight: bold; padding: 0 6px;"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        "background-color: #2e6b3e; color: white; padding: 0 6px;"
+                    )
+                btn.clicked.connect(lambda _=False, frame_num=pf: cmds.currentTime(frame_num, edit=True))
+                self.pin_keys_layout.addWidget(btn)
+            self.pin_keys_layout.addStretch()
+        else:
+            empty_lbl = QtWidgets.QLabel("None (place/drag pins to create Pin Keys)")
+            empty_lbl.setStyleSheet("color: #888888; font-size: 11px;")
+            self.pin_keys_layout.addWidget(empty_lbl)
+            self.pin_keys_layout.addStretch()
+
         if pins and is_pinned_f:
             self.error_label.setText(
                 f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px | Keys: {len(pinned_frames)}"
@@ -610,12 +729,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def closeEvent(self, event):
         self.state.remove_listener(self._refresh_ui)
-        if self._time_job_id is not None and cmds.scriptJob(exists=self._time_job_id):
-            try:
-                cmds.scriptJob(kill=self._time_job_id, force=True)
-            except Exception:
-                pass
-            self._time_job_id = None
+        for job_attr in ("_time_job_id", "_scene_job_id"):
+            jid = getattr(self, job_attr, None)
+            if jid is not None and cmds.scriptJob(exists=jid):
+                try:
+                    cmds.scriptJob(kill=jid, force=True)
+                except Exception:
+                    pass
+                setattr(self, job_attr, None)
         if self.state.tool_active:
             try:
                 cmds.setToolTo("selectSuperContext")

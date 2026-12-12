@@ -2,7 +2,7 @@
 
 import os
 import re
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 import numpy as np
 import cv2
 
@@ -188,6 +188,54 @@ def apply_cv_pose_to_mesh(
     fn_xform.setTransformation(t_mat)
 
 
+def apply_cv_pose_to_camera(
+    mesh_transform: str,
+    camera_transform: str,
+    R_cv: np.ndarray,
+    t_cv: np.ndarray,
+) -> None:
+    """Apply OpenCV (R_cv, t_cv) pose to Maya `camera_transform` while keeping `mesh_transform` fixed.
+
+    Since T_cv = MAYA_TO_CV_CAM @ M_cam^-1 @ M_obj_rigid, inverting gives:
+        M_cam_world = M_obj_rigid @ T_cv^-1 @ MAYA_TO_CV_CAM
+    """
+    T_cv = np.eye(4, dtype=np.float64)
+    T_cv[:3, :3] = R_cv
+    T_cv[:3, 3] = t_cv.reshape(3)
+
+    M_obj = get_world_matrix_col(mesh_transform)
+    scale = get_mesh_scale(mesh_transform)
+    inv_scale_mat = np.diag([1.0 / scale[0], 1.0 / scale[1], 1.0 / scale[2], 1.0])
+    M_obj_rigid = M_obj @ inv_scale_mat
+
+    M_cam_world = M_obj_rigid @ np.linalg.inv(T_cv) @ MAYA_TO_CV_CAM
+
+    cam_dag = get_dag_path(camera_transform)
+    parent_inv = mmatrix_to_col_np(cam_dag.exclusiveMatrixInverse())
+    M_local = parent_inv @ M_cam_world
+
+    fn_xform = om2.MFnTransform(cam_dag)
+    orig_scale = fn_xform.scale()
+    t_mat = om2.MTransformationMatrix(col_np_to_mmatrix(M_local))
+    t_mat.setScale(orig_scale, om2.MSpace.kTransform)
+    fn_xform.setTransformation(t_mat)
+
+
+def apply_cv_pose(
+    mesh_transform: str,
+    camera_transform: str,
+    R_cv: np.ndarray,
+    t_cv: np.ndarray,
+    track_mode: str = "object",
+) -> str:
+    """Apply (R_cv, t_cv) to either mesh ('object' mode) or camera ('camera' mode). Returns animated node."""
+    if track_mode == "camera":
+        apply_cv_pose_to_camera(mesh_transform, camera_transform, R_cv, t_cv)
+        return camera_transform
+    apply_cv_pose_to_mesh(mesh_transform, camera_transform, R_cv, t_cv)
+    return mesh_transform
+
+
 def project_local_point_to_vp(
     local_pos: Tuple[float, float, float],
     mesh_transform: str,
@@ -282,12 +330,104 @@ def detect_image_sequence_range(file_path: str) -> Tuple[bool, int, int]:
     return False, 1, 1
 
 
-def create_camera_from_footage(file_path: str) -> Tuple[str, int, int, int, int]:
-    """Create a tracking camera, attach image sequence plane, match aspect ratio & timeline, and look through it.
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
+
+
+def is_video_file(file_path: str) -> bool:
+    return os.path.splitext(file_path)[1].lower() in VIDEO_EXTENSIONS
+
+
+def _set_maya_fps_from_video(fps: float) -> Optional[str]:
+    """Match Maya's time unit to the closest standard video FPS."""
+    if fps <= 0:
+        return None
+    fps_map = [
+        (23.976, "23.976fps"),
+        (24.0, "film"),
+        (25.0, "pal"),
+        (29.97, "29.97fps"),
+        (30.0, "ntsc"),
+        (48.0, "show"),
+        (50.0, "palf"),
+        (59.94, "59.94fps"),
+        (60.0, "ntscf"),
+    ]
+    closest_fps, unit_name = min(fps_map, key=lambda item: abs(item[0] - fps))
+    if abs(closest_fps - fps) <= 1.2:
+        try:
+            cmds.currentUnit(time=unit_name, updateAnimation=False)
+            return unit_name
+        except Exception:
+            pass
+    return None
+
+
+def extract_video_to_image_sequence(
+    video_path: str,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    jpeg_quality: int = 95,
+) -> Tuple[str, int, float]:
+    """Extract a video file (.mp4/.mov/...) into a numbered JPG sequence next to the video.
+
+    Reuses already-extracted frames if the output folder already contains them.
+
+    Returns:
+        (first_frame_path, frame_count, video_fps)
+    """
+    video_dir, video_name = os.path.split(video_path)
+    stem, _ext = os.path.splitext(video_name)
+    out_dir = os.path.join(video_dir, f"{stem}_frames")
+    os.makedirs(out_dir, exist_ok=True)
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video file: {video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+    first_frame_path = os.path.join(out_dir, f"{stem}_0001.jpg")
+    # Reuse existing extracted sequence if frame count already matches
+    if os.path.isfile(first_frame_path):
+        existing_jpgs = [f for f in os.listdir(out_dir) if f.lower().endswith(".jpg")]
+        if total_est > 0 and abs(len(existing_jpgs) - total_est) <= 2:
+            cap.release()
+            _set_maya_fps_from_video(fps)
+            return first_frame_path, len(existing_jpgs), fps
+
+    idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            idx += 1
+            out_path = os.path.join(out_dir, f"{stem}_{idx:04d}.jpg")
+            cv2.imwrite(out_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+            if progress_cb and (idx == 1 or idx % 5 == 0 or idx == total_est):
+                progress_cb(idx, max(idx, total_est), f"Extracting video frame {idx}/{total_est or '?'}...")
+    finally:
+        cap.release()
+
+    if idx == 0:
+        raise RuntimeError(f"No frames could be decoded from video: {video_path}")
+
+    _set_maya_fps_from_video(fps)
+    return first_frame_path, idx, fps
+
+
+def create_camera_from_footage(
+    file_path: str,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[str, int, int, int, int]:
+    """Create a tracking camera from an image sequence OR video file, match aspect ratio & timeline.
 
     Returns:
         (cam_transform, min_frame, max_frame, img_w, img_h)
     """
+    if is_video_file(file_path):
+        file_path, _count, _fps = extract_video_to_image_sequence(file_path, progress_cb=progress_cb)
+
     img = cv2.imread(file_path, cv2.IMREAD_UNCHANGED)
     img_h, img_w = (img.shape[0], img.shape[1]) if img is not None else (1080, 1920)
     aspect = float(img_w) / float(max(1, img_h))

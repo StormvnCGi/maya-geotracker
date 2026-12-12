@@ -222,16 +222,25 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
     else:
         R_new, t_new, errs = solve_pose_from_pins(obj_pts, img_pts, K, R_init, t_init)
 
-    camera_utils.apply_cv_pose_to_mesh(state.mesh_transform, state.camera_transform, R_new, t_new)
+    animated_node = camera_utils.apply_cv_pose(
+        state.mesh_transform, state.camera_transform, R_new, t_new, track_mode=state.track_mode
+    )
 
     if keyframe or state.auto_keyframe:
-        cmds.setKeyframe(state.mesh_transform, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+        attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
+        cmds.setKeyframe(animated_node, attribute=attrs)
+        # Highlight Pin Keyframe with special yellow/gold tick on Maya's Time Slider
+        try:
+            cmds.keyframe(animated_node, attribute=attrs, time=(cur_f, cur_f), edit=True, tickDrawSpecial=True)
+        except Exception:
+            pass
 
     for pin, err in zip(active_pins, errs):
         pin.error_px = float(err)
 
     mean_err = float(np.mean(errs)) if len(errs) else 0.0
     state.last_mean_error = mean_err
-    state.last_status = f"Frame {cur_f}: Solved {len(active_pins)} pin(s) | Err: {mean_err:.2f} px{focal_note}"
+    mode_tag = "CAM" if state.track_mode == "camera" else "OBJ"
+    state.last_status = f"Frame {cur_f} [{mode_tag}]: Solved {len(active_pins)} pin(s) | Err: {mean_err:.2f} px{focal_note}"
     state.notify()
     return True, mean_err

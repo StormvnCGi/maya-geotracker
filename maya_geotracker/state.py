@@ -1,8 +1,14 @@
-"""Shared state container for Maya GeoTracker with persistent 3D pins & per-frame 2D targets."""
+"""Shared state container for Maya GeoTracker with scene persistence & Object/Camera track modes."""
 
 from dataclasses import dataclass
+import json
 from typing import Callable, Dict, List, Optional, Tuple
+import maya.cmds as cmds
 import maya.api.OpenMayaAnim as oma2
+
+
+OVERLAY_NODE_TYPE = "geoTrackerOverlay"
+PERSIST_ATTR_NAME = "geoTrackerSessionJson"
 
 
 @dataclass
@@ -14,19 +20,14 @@ class Pin:
 
 
 class GeoTrackerState:
-    """Singleton state shared between the PySide6 UI, Viewport 2.0 Overlay, Pin Context, and Tracker.
-
-    Pins persist on the 3D mesh across all frames (just like KeenTools GeoTracker):
-    - On frames where you place/drag pins, their 2D screen targets are stored in `targets_by_frame[frame]`.
-    - On other frames, pins remain visible riding along on the 3D mesh; dragging any pin snapshots
-      the other pins on that frame and turns it into a new Pin Keyframe.
-    """
+    """Singleton state shared between the UI, Viewport 2.0 Overlay, Pin Context, and Tracker."""
 
     _instance: Optional["GeoTrackerState"] = None
 
     def __init__(self) -> None:
         self.mesh_transform: str = ""
         self.camera_transform: str = ""
+        self.track_mode: str = "object"  # "object" or "camera"
         self.pins: List[Pin] = []
         # frame -> {pin_id: (ray_x, ray_y)}
         self.targets_by_frame: Dict[int, Dict[int, Tuple[float, float]]] = {}
@@ -40,7 +41,7 @@ class GeoTrackerState:
         self.tracking_active: bool = False
         self.cancel_tracking: bool = False
         self.last_mean_error: float = 0.0
-        self.last_status: str = "Ready. Pick a mesh and camera, then activate Pin Tool."
+        self.last_status: str = "Ready. Load footage/video or pick a mesh & camera."
         self._listeners: List[Callable[[], None]] = []
 
     @classmethod
@@ -70,6 +71,10 @@ class GeoTrackerState:
             return int(round(oma2.MAnimControl.currentTime().value))
         except Exception:
             return 1
+
+    def active_target_node(self) -> str:
+        """Return the transform node being animated (mesh in Object mode, camera in Camera mode)."""
+        return self.camera_transform if self.track_mode == "camera" else self.mesh_transform
 
     def get_pinned_frames(self) -> List[int]:
         return sorted(f for f, tmap in self.targets_by_frame.items() if tmap)
@@ -104,6 +109,7 @@ class GeoTrackerState:
         self.pins.append(pin)
         self.targets_by_frame.setdefault(f, {})[pin.pin_id] = (float(ray_x), float(ray_y))
         self.active_pin_id = pin.pin_id
+        self.save_to_scene()
         self.notify()
         return pin
 
@@ -125,6 +131,7 @@ class GeoTrackerState:
                     self.active_pin_id = None
                 if self.hover_pin_id == pin_id:
                     self.hover_pin_id = None
+                self.save_to_scene()
                 self.notify()
                 return True
         return False
@@ -134,6 +141,7 @@ class GeoTrackerState:
         f = self.current_frame() if frame is None else int(frame)
         self.targets_by_frame.pop(f, None)
         self.last_mean_error = 0.0
+        self.save_to_scene()
         self.notify()
 
     def clear_pins(self) -> None:
@@ -143,7 +151,116 @@ class GeoTrackerState:
         self.active_pin_id = None
         self.hover_pin_id = None
         self.last_mean_error = 0.0
+        self.save_to_scene()
         self.notify()
 
     def clear_all_pins(self) -> None:
         self.clear_pins()
+
+    # ------------------------------------------------------------------
+    # Scene Persistence (stores pins & settings inside the Maya .ma/.mb)
+    # ------------------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        return {
+            "version": 1,
+            "mesh_transform": self.mesh_transform,
+            "camera_transform": self.camera_transform,
+            "track_mode": self.track_mode,
+            "next_pin_id": self._next_pin_id,
+            "pins": [
+                {"pin_id": p.pin_id, "local_pos": list(p.local_pos)}
+                for p in self.pins
+            ],
+            "targets_by_frame": {
+                str(frame): {str(pid): list(xy) for pid, xy in tmap.items()}
+                for frame, tmap in self.targets_by_frame.items()
+            },
+        }
+
+    def from_dict(self, payload: dict) -> None:
+        mesh = payload.get("mesh_transform", "")
+        cam = payload.get("camera_transform", "")
+        self.mesh_transform = mesh if (mesh and cmds.objExists(mesh)) else ""
+        self.camera_transform = cam if (cam and cmds.objExists(cam)) else ""
+        mode = payload.get("track_mode", "object")
+        self.track_mode = mode if mode in ("object", "camera") else "object"
+
+        self.pins = [
+            Pin(
+                pin_id=int(item["pin_id"]),
+                local_pos=(
+                    float(item["local_pos"][0]),
+                    float(item["local_pos"][1]),
+                    float(item["local_pos"][2]),
+                ),
+            )
+            for item in payload.get("pins", [])
+        ]
+        self.targets_by_frame = {}
+        for f_str, tmap in payload.get("targets_by_frame", {}).items():
+            f_int = int(f_str)
+            self.targets_by_frame[f_int] = {
+                int(pid_str): (float(xy[0]), float(xy[1]))
+                for pid_str, xy in tmap.items()
+            }
+
+        max_id = max((p.pin_id for p in self.pins), default=0)
+        self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
+        self.active_pin_id = None
+        self.hover_pin_id = None
+
+    def _get_or_create_overlay_node(self, create: bool = False) -> Optional[str]:
+        try:
+            nodes = cmds.ls(type=OVERLAY_NODE_TYPE) or []
+            if nodes:
+                return nodes[0]
+            if not create:
+                return None
+            if OVERLAY_NODE_TYPE not in (cmds.allNodeTypes() or []):
+                return None
+            shape = cmds.createNode(OVERLAY_NODE_TYPE, name="geoTrackerOverlayShape")
+            parent = cmds.listRelatives(shape, parent=True, fullPath=True)
+            if parent:
+                try:
+                    cmds.rename(parent[0], "geoTrackerOverlay")
+                except Exception:
+                    pass
+            return shape
+        except Exception:
+            return None
+
+    def save_to_scene(self) -> bool:
+        """Persist current pins, targets, and settings into the Maya scene's overlay node."""
+        node = self._get_or_create_overlay_node(create=bool(self.pins))
+        if not node or not cmds.objExists(node):
+            return False
+        try:
+            if not cmds.attributeQuery(PERSIST_ATTR_NAME, node=node, exists=True):
+                cmds.addAttr(node, longName=PERSIST_ATTR_NAME, dataType="string", hidden=True)
+            data_str = json.dumps(self.to_dict())
+            cmds.setAttr(f"{node}.{PERSIST_ATTR_NAME}", data_str, type="string")
+            return True
+        except Exception:
+            return False
+
+    def load_from_scene(self) -> bool:
+        """Restore saved GeoTracker pins & settings from the currently open Maya scene."""
+        node = self._get_or_create_overlay_node(create=False)
+        if not node or not cmds.objExists(node):
+            return False
+        if not cmds.attributeQuery(PERSIST_ATTR_NAME, node=node, exists=True):
+            return False
+        try:
+            raw = cmds.getAttr(f"{node}.{PERSIST_ATTR_NAME}") or ""
+            if not raw.strip():
+                return False
+            payload = json.loads(raw)
+            self.from_dict(payload)
+            self.last_status = (
+                f"Restored {len(self.pins)} pin(s) across {len(self.get_pinned_frames())} keyframe(s) from scene."
+            )
+            self.notify()
+            return True
+        except Exception:
+            return False
