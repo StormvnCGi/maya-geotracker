@@ -48,6 +48,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.add_listener(self._refresh_ui)
         if not self.state.pins:
             self.state.load_from_scene()
+        self._init_scene_fps()
         self._populate_cameras()
         self._sync_timeline_range()
         self._install_script_jobs()
@@ -59,16 +60,24 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         root.setContentsMargins(10, 10, 10, 10)
 
         # --- 1. Scene Setup ---
-        setup_grp = QtWidgets.QGroupBox("1. Footage, Camera & Target Mesh")
+        setup_grp = QtWidgets.QGroupBox("1. Scene FPS, Footage, Camera & Target Mesh")
         setup_layout = QtWidgets.QGridLayout(setup_grp)
         setup_layout.setSpacing(6)
+
+        setup_layout.addWidget(QtWidgets.QLabel("Scene FPS:"), 0, 0)
+        self.fps_combo = QtWidgets.QComboBox()
+        for label, unit in camera_utils.FPS_OPTIONS:
+            self.fps_combo.addItem(label, unit)
+        self.sync_gate_btn = QtWidgets.QPushButton("Gate OK")
+        setup_layout.addWidget(self.fps_combo, 0, 1)
+        setup_layout.addWidget(self.sync_gate_btn, 0, 2)
 
         self.load_plate_btn = QtWidgets.QPushButton("Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...")
         self.load_plate_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
         self.load_plate_btn.setMinimumHeight(28)
-        setup_layout.addWidget(self.load_plate_btn, 0, 0, 1, 3)
+        setup_layout.addWidget(self.load_plate_btn, 1, 0, 1, 3)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Track Mode:"), 1, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Track Mode:"), 2, 0)
         mode_row = QtWidgets.QHBoxLayout()
         self.mode_obj_rb = QtWidgets.QRadioButton("Track Object (Move Mesh)")
         self.mode_cam_rb = QtWidgets.QRadioButton("Track Camera (Move Cam)")
@@ -76,28 +85,28 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mode_cam_rb.setChecked(self.state.track_mode == "camera")
         mode_row.addWidget(self.mode_obj_rb)
         mode_row.addWidget(self.mode_cam_rb)
-        setup_layout.addLayout(mode_row, 1, 1, 1, 2)
+        setup_layout.addLayout(mode_row, 2, 1, 1, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Camera:"), 2, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Camera:"), 3, 0)
         self.cam_combo = QtWidgets.QComboBox()
         self.active_cam_btn = QtWidgets.QPushButton("Active View")
-        setup_layout.addWidget(self.cam_combo, 2, 1)
-        setup_layout.addWidget(self.active_cam_btn, 2, 2)
+        setup_layout.addWidget(self.cam_combo, 3, 1)
+        setup_layout.addWidget(self.active_cam_btn, 3, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Target Mesh:"), 3, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Target Mesh:"), 4, 0)
         self.mesh_edit = QtWidgets.QLineEdit()
         self.mesh_edit.setReadOnly(True)
         self.mesh_edit.setPlaceholderText("Pick mesh or create a preset below...")
         self.pick_mesh_btn = QtWidgets.QPushButton("From Selection")
-        setup_layout.addWidget(self.mesh_edit, 3, 1)
-        setup_layout.addWidget(self.pick_mesh_btn, 3, 2)
+        setup_layout.addWidget(self.mesh_edit, 4, 1)
+        setup_layout.addWidget(self.pick_mesh_btn, 4, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Quick Preset:"), 4, 0)
+        setup_layout.addWidget(QtWidgets.QLabel("Quick Preset:"), 5, 0)
         self.preset_combo = QtWidgets.QComboBox()
         self.preset_combo.addItems(mesh_presets.PRESET_NAMES)
         self.create_preset_btn = QtWidgets.QPushButton("Create Mesh")
-        setup_layout.addWidget(self.preset_combo, 4, 1)
-        setup_layout.addWidget(self.create_preset_btn, 4, 2)
+        setup_layout.addWidget(self.preset_combo, 5, 1)
+        setup_layout.addWidget(self.create_preset_btn, 5, 2)
 
         root.addWidget(setup_grp)
 
@@ -234,13 +243,25 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         track_layout.addLayout(range_row)
 
         transport_row = QtWidgets.QHBoxLayout()
+        track_btn_style = (
+            "QPushButton { background-color: #1f7a6e; color: white; font-weight: bold; padding: 4px 8px; }"
+            "QPushButton:hover { background-color: #269688; }"
+            "QPushButton:pressed { background-color: #165950; }"
+        )
         self.track_back_btn = QtWidgets.QPushButton("<< Track Back")
+        self.track_back_btn.setStyleSheet(track_btn_style)
+        self.track_back_btn.setMinimumHeight(28)
         self.step_back_btn = QtWidgets.QPushButton("< -1")
+        self.step_back_btn.setMinimumHeight(28)
         self.step_fwd_btn = QtWidgets.QPushButton("+1 >")
+        self.step_fwd_btn.setMinimumHeight(28)
         self.track_fwd_btn = QtWidgets.QPushButton("Track Fwd >>")
+        self.track_fwd_btn.setStyleSheet(track_btn_style)
+        self.track_fwd_btn.setMinimumHeight(28)
         self.stop_track_btn = QtWidgets.QPushButton("Stop")
+        self.stop_track_btn.setMinimumHeight(28)
         self.stop_track_btn.setEnabled(False)
-        self.stop_track_btn.setStyleSheet("background-color: #8b2626; color: white;")
+        self.stop_track_btn.setStyleSheet("background-color: #8b2626; color: white; font-weight: bold;")
         transport_row.addWidget(self.track_back_btn)
         transport_row.addWidget(self.step_back_btn)
         transport_row.addWidget(self.step_fwd_btn)
@@ -279,6 +300,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         root.addWidget(self.status_label)
 
     def _connect_signals(self):
+        self.fps_combo.currentIndexChanged.connect(self._on_fps_changed)
+        self.sync_gate_btn.clicked.connect(self._on_sync_gate)
         self.pick_mesh_btn.clicked.connect(self._on_pick_mesh)
         self.create_preset_btn.clicked.connect(self._on_create_preset)
         self.mode_obj_rb.toggled.connect(self._on_track_mode_changed)
@@ -328,12 +351,59 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         except Exception:
             self._scene_job_id = None
 
+    def _init_scene_fps(self):
+        """Sync FPS combo with Maya; default fresh scenes to 25 fps (PAL) safely."""
+        cur_unit = camera_utils.get_maya_fps_unit()
+        # If fresh scene with no pins yet and Maya is at factory default 24fps, default to 25fps (PAL)
+        has_pins = bool(self.state.pins)
+        if not has_pins and cur_unit == "film":
+            camera_utils.set_maya_fps_safe(camera_utils.DEFAULT_FPS_UNIT)
+            cur_unit = camera_utils.DEFAULT_FPS_UNIT
+        self._select_fps_unit_in_combo(cur_unit)
+
+    def _select_fps_unit_in_combo(self, unit_name: str):
+        self.fps_combo.blockSignals(True)
+        idx = self.fps_combo.findData(unit_name)
+        if idx < 0:
+            idx = self.fps_combo.findData(camera_utils.DEFAULT_FPS_UNIT)
+        if idx >= 0:
+            self.fps_combo.setCurrentIndex(idx)
+        self.fps_combo.blockSignals(False)
+
+    def _on_fps_changed(self, idx: int):
+        unit = self.fps_combo.itemData(idx)
+        label = self.fps_combo.itemText(idx)
+        if unit and camera_utils.set_maya_fps_safe(unit):
+            self.state.last_status = f"Scene FPS set to {label} (keyframes kept at exact integer frames)."
+            self.state.notify()
+
+    def _on_sync_gate(self):
+        cam = self.state.camera_transform
+        ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=True)
+        self.state.last_status = msg
+        self._update_gate_indicator()
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _update_gate_indicator(self):
+        cam = self.state.camera_transform
+        ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=False)
+        if not ok:
+            self.sync_gate_btn.setText("Sync Gate!")
+            self.sync_gate_btn.setToolTip(msg + " — Click to match Camera Film Gate & Resolution to footage.")
+            self.sync_gate_btn.setStyleSheet("background-color: #b86b14; color: white; font-weight: bold;")
+        else:
+            self.sync_gate_btn.setText("Gate OK")
+            self.sync_gate_btn.setToolTip(msg)
+            self.sync_gate_btn.setStyleSheet("")
+
     def _on_scene_opened(self):
         if not self.state.load_from_scene():
             self.state.pins.clear()
             self.state.targets_by_frame.clear()
             self.state.mesh_transform = ""
             self.state.camera_transform = ""
+        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self._populate_cameras()
         self._sync_timeline_range()
         self._refresh_ui()
@@ -444,9 +514,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.status_label.setText(msg)
             QtWidgets.QApplication.processEvents()
 
+        selected_fps_unit = self.fps_combo.currentData() or camera_utils.DEFAULT_FPS_UNIT
         try:
             cam_xform, min_f, max_f, img_w, img_h = camera_utils.create_camera_from_footage(
-                file_path, progress_cb=on_extract_progress if is_vid else None
+                file_path,
+                progress_cb=on_extract_progress if is_vid else None,
+                sequence_fps_unit=selected_fps_unit,
             )
         except Exception as exc:
             self.track_progress.setVisible(False)
@@ -457,14 +530,16 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             if is_vid:
                 self.track_progress.setVisible(False)
 
+        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self.state.camera_transform = cam_xform
         self.state.save_to_scene()
         self._populate_cameras()
         self.cam_combo.setCurrentText(cam_xform)
         self.start_frame_spin.setValue(min_f)
         self.end_frame_spin.setValue(max_f)
+        self._update_gate_indicator()
         self.state.last_status = (
-            f"Created camera '{cam_xform}' ({img_w}x{img_h}, frames {min_f}..{max_f})."
+            f"Created camera '{cam_xform}' ({img_w}x{img_h}, {self.fps_combo.currentText()}, frames {min_f}..{max_f})."
         )
         self.state.notify()
         self._refresh_viewport()
@@ -650,6 +725,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mode_obj_rb.blockSignals(False)
         self.mode_cam_rb.blockSignals(False)
         self.keyframe_btn.setText("Keyframe Cam" if self.state.track_mode == "camera" else "Keyframe Mesh")
+        self._update_gate_indicator()
 
         self.toggle_tool_btn.blockSignals(True)
         self.toggle_tool_btn.setChecked(self.state.tool_active)

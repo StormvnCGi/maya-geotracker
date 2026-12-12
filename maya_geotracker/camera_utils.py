@@ -332,9 +332,105 @@ def detect_image_sequence_range(file_path: str) -> Tuple[bool, int, int]:
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 
+FPS_OPTIONS = [
+    ("24 fps (Film)", "film"),
+    ("25 fps (PAL)", "pal"),
+    ("29.97 fps", "29.97fps"),
+    ("30 fps (NTSC)", "ntsc"),
+    ("50 fps", "palf"),
+    ("60 fps", "ntscf"),
+]
+DEFAULT_FPS_UNIT = "pal"  # 25 fps default
+
 
 def is_video_file(file_path: str) -> bool:
     return os.path.splitext(file_path)[1].lower() in VIDEO_EXTENSIONS
+
+
+def get_maya_fps_unit() -> str:
+    try:
+        return str(cmds.currentUnit(query=True, time=True))
+    except Exception:
+        return DEFAULT_FPS_UNIT
+
+
+def set_maya_fps_safe(unit_name: str) -> bool:
+    """Change Maya's time unit WITHOUT rescaling/shifting existing keyframes."""
+    try:
+        cmds.currentUnit(time=unit_name, updateAnimation=False)
+        return True
+    except Exception:
+        return False
+
+
+def _find_active_image_plane_file(camera_transform: str) -> Optional[str]:
+    if not camera_transform or not cmds.objExists(camera_transform):
+        return None
+    cam_shapes = cmds.listRelatives(camera_transform, shapes=True, type="camera", fullPath=True) or []
+    if not cam_shapes:
+        return None
+    planes = cmds.listConnections(cam_shapes[0], type="imagePlane") or []
+    for p in planes:
+        ip = p if cmds.nodeType(p) == "imagePlane" else (
+            (cmds.listRelatives(p, shapes=True, type="imagePlane", fullPath=True) or [None])[0]
+        )
+        if not ip:
+            continue
+        img_name = (cmds.getAttr(f"{ip}.imageName") or "").strip()
+        if img_name and os.path.isfile(img_name):
+            return img_name
+    return None
+
+
+def check_or_sync_camera_gate(camera_transform: str, apply_sync: bool = False) -> Tuple[bool, str]:
+    """Check (or fix) whether `camera_transform` film aperture & render resolution match its footage.
+
+    Returns:
+        (is_synced, description)
+    """
+    if not camera_transform or not cmds.objExists(camera_transform):
+        return True, "No camera"
+
+    img_path = _find_active_image_plane_file(camera_transform)
+    if not img_path:
+        return True, "No footage"
+
+    img = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return True, "Unreadable footage"
+
+    img_h, img_w = int(img.shape[0]), int(img.shape[1])
+    aspect = float(img_w) / float(max(1, img_h))
+
+    cam_shapes = cmds.listRelatives(camera_transform, shapes=True, type="camera", fullPath=True) or []
+    if not cam_shapes:
+        return True, "No camera shape"
+    cam = cam_shapes[0]
+
+    h_ap = float(cmds.getAttr(f"{cam}.horizontalFilmAperture"))
+    v_ap = float(cmds.getAttr(f"{cam}.verticalFilmAperture"))
+    cam_aspect = h_ap / max(1e-6, v_ap)
+
+    res_w = int(cmds.getAttr("defaultResolution.width")) if cmds.objExists("defaultResolution") else img_w
+    res_h = int(cmds.getAttr("defaultResolution.height")) if cmds.objExists("defaultResolution") else img_h
+
+    aspect_ok = abs(cam_aspect - aspect) < 0.01
+    res_ok = (res_w == img_w and res_h == img_h)
+
+    if aspect_ok and res_ok:
+        return True, f"Gate OK ({img_w}x{img_h})"
+
+    if not apply_sync:
+        return False, f"Gate Mismatch! ({img_w}x{img_h})"
+
+    cmds.setAttr(f"{cam}.filmFit", 1)  # Horizontal
+    cmds.setAttr(f"{cam}.verticalFilmAperture", h_ap / aspect)
+    cmds.setAttr(f"{cam}.displayResolution", 1)
+    if cmds.objExists("defaultResolution"):
+        cmds.setAttr("defaultResolution.width", img_w)
+        cmds.setAttr("defaultResolution.height", img_h)
+        cmds.setAttr("defaultResolution.deviceAspectRatio", aspect)
+    return True, f"Synced Gate ({img_w}x{img_h})"
 
 
 def _set_maya_fps_from_video(fps: float) -> Optional[str]:
@@ -419,14 +515,17 @@ def extract_video_to_image_sequence(
 def create_camera_from_footage(
     file_path: str,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    sequence_fps_unit: Optional[str] = DEFAULT_FPS_UNIT,
 ) -> Tuple[str, int, int, int, int]:
-    """Create a tracking camera from an image sequence OR video file, match aspect ratio & timeline.
+    """Create a tracking camera from an image sequence OR video file, match FPS, aspect ratio & timeline.
 
     Returns:
         (cam_transform, min_frame, max_frame, img_w, img_h)
     """
     if is_video_file(file_path):
         file_path, _count, _fps = extract_video_to_image_sequence(file_path, progress_cb=progress_cb)
+    elif sequence_fps_unit:
+        set_maya_fps_safe(sequence_fps_unit)
 
     img = cv2.imread(file_path, cv2.IMREAD_UNCHANGED)
     img_h, img_w = (img.shape[0], img.shape[1]) if img is not None else (1080, 1920)
