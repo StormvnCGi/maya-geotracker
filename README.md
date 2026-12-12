@@ -15,6 +15,12 @@ A model-based 3D object, face, and camera tracker for **Autodesk Maya 2022 – 2
 - **Temporal Curve Smoothing**: Savitzky-Golay smoothing that preserves exact Pin Keyframes.
 
 ---
+[![Maya GeoTracker Demo](https://img.youtube.com/vi/eXpCySAJITo/maxresdefault.jpg)](https://youtu.be/eXpCySAJITo)
+
+
+
+https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
+
 
 ## Installation (1-Click Drag & Drop)
 
