@@ -1,0 +1,14 @@
+# Bundled Python dependencies (auto-installed per-user by drag_drop_install.py)
+vendor/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
