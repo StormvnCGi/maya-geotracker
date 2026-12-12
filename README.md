@@ -13,6 +13,7 @@ A model-based 3D object & face tracker for **Autodesk Maya 2025 / 2026** (Python
 - **Temporal Curve Smoothing**: Savitzky-Golay smoothing that preserves exact Pin Keyframes.
 
 ---
+https://youtu.be/eXpCySAJITo
 
 ## Installation (1-Click Drag & Drop)
 
