@@ -2,6 +2,8 @@
 
 A model-based 3D object, face, and camera tracker for **Autodesk Maya 2022 – 2026** (PySide2 / PySide6 + Viewport 2.0 + OpenCV + SciPy), inspired by KeenTools GeoTracker.
 
+[![Maya GeoTracker Demo](https://img.youtube.com/vi/4nFsFUn9LHE/maxresdefault.jpg)](https://youtu.be/4nFsFUn9LHE)
+
 [![Maya GeoTracker Demo](https://img.youtube.com/vi/eXpCySAJITo/maxresdefault.jpg)](https://youtu.be/eXpCySAJITo)
 
 https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
