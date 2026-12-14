@@ -1,38 +1,38 @@
 # Maya GeoTracker
 
-A model-based 3D object, face, and camera tracker for **Autodesk Maya 2022 – 2026** (PySide2/PySide6 + Viewport 2.0 + OpenCV + SciPy), inspired by KeenTools GeoTracker.
+A model-based 3D object, face, and camera tracker for **Autodesk Maya 2022 – 2026** (PySide2 / PySide6 + Viewport 2.0 + OpenCV + SciPy), inspired by KeenTools GeoTracker.
 
-## Features
-- **1-Click Video (`.mp4`/`.mov`) or Image Sequence Auto-Camera**: Load a video file or image sequence to automatically extract frames (if video), match FPS/aspect ratio/render resolution, create a tracking camera, sync the timeline, and switch the active viewport.
-- **Track Object & Track Camera Modes**: Move the 3D mesh in front of a static camera (`Track Object`), OR keep the 3D mesh fixed in world space and solve 6-DoF camera motion (`Track Camera`).
-- **Scene Pin Persistence**: All 3D pins, per-frame targets, and settings are automatically saved inside your Maya `.ma`/`.mb` scene and restored when reopened.
-- **Built-in 3D Presets**: Spawn ready-to-track **Human Head**, **Front-Only Face Mask**, **Hand**, **Car**, **Plane**, **Box**, or **Cylinder** meshes right in front of the camera (powered by Maya's Sculpting Base Meshes).
-- **Clean Tracking Wireframe Display**: Hide back-facing wireframes (`backfaceCulling = Full`) and dim/tint the front wireframe so footage remains crystal clear in Wireframe mode (`4`).
-- **Interactive Viewport 2.0 Pinning**: Click directly on the 3D mesh to place pins and drag in 2D to solve 6-DoF pose in real time (supports 1, 2, 3, and 4+ pins, non-uniformly scaled meshes, and optional **Focal Length Estimation**).
-- **Persistent 3D Pins Across Frames**: Pins ride along with the 3D mesh as you scrub the timeline; drag any pin on a new frame to instantly create a new Pin Keyframe.
-- **Feature-Guided Optical Flow Auto-Tracking**: Detects sharp image corners (CLAHE + Shi-Tomasi + `cornerSubPix`) inside the projected mesh silhouette, raycasts them onto the 3D mesh, and tracks with 4-level Bidirectional Pyramidal Lucas-Kanade + `solvePnPRansac` + Robust Soft-L1 Levenberg-Marquardt.
-- **Bidirectional Zero-Drift Refine**: Tracks forward & backward between every pair of Pin Keyframes and blends with Quaternion SLERP to eliminate cumulative drift.
-- **Temporal Curve Smoothing**: Savitzky-Golay smoothing that preserves exact Pin Keyframes.
-
----
 [![Maya GeoTracker Demo](https://img.youtube.com/vi/eXpCySAJITo/maxresdefault.jpg)](https://youtu.be/eXpCySAJITo)
-
-
 
 https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 
+---
+
+## Features
+- **Scene FPS & Gate Sync**: Built-in FPS selector (`24 / 25 / 29.97 / 30 / 50 / 60 fps`, default **25 fps**) that never shifts existing keyframes, plus a **Gate OK / Sync Gate!** checker to keep Camera Film Aperture & Render Resolution matched 1:1 to footage.
+- **1-Click Video (`.mp4`/`.mov`) or Image Sequence Auto-Camera**: Load a video file or image sequence to automatically extract frames (if video), match FPS & resolution, create a tracking camera, sync the timeline, and switch the active viewport.
+- **Track Object & Track Camera Modes**: Move the 3D mesh in front of a static camera (`Track Object`), or keep the 3D mesh fixed in world space and solve 6-DoF camera motion (`Track Camera`).
+- **Scene Pin Persistence**: All 3D pins, per-frame targets, and settings are automatically saved inside your Maya `.ma`/`.mb` scene and restored on reopen.
+- **Built-in 3D Presets**: Spawn ready-to-track **Human Head**, **Front-Only Face Mask**, **Hand**, **Car**, **Plane**, **Box**, or **Cylinder** meshes right in front of the camera (powered by Maya's Sculpting Base Meshes).
+- **Clean Tracking Wireframe Display**: Hide back-facing wireframes (`backfaceCulling = Full`) and dim/tint the front wireframe so footage stays crystal clear in Wireframe mode (`4`).
+- **Interactive Viewport 2.0 Pinning**: Click directly on the 3D mesh to place pins and drag in 2D to solve 6-DoF pose in real time (supports 1–4+ pins, non-uniformly scaled meshes, and optional **Focal Length Estimation**).
+- **Persistent 3D Pins & Visual Pin Keyframes**: Pins ride along on the 3D mesh across frames; clickable `[F0] [F86] [F147]` pills in the UI and gold special ticks on Maya's Time Slider highlight every Pin Keyframe.
+- **Feature-Guided Optical Flow & Zero-Drift Refine**: CLAHE + Shi-Tomasi 3D raycast tracking, 4-level Bidirectional LK flow, `solvePnPRansac` + Robust Soft-L1 LM, Bidirectional SLERP Refine between Pin Keyframes, and Savitzky-Golay curve smoothing.
+
+---
 
 ## Installation (1-Click Drag & Drop)
 
-1. Download or clone this repository and unzip it to any folder (e.g. `D:\AI Tools\maya_geotracker`).
-2. Open **Autodesk Maya 2025 / 2026**.
-3. **Drag and drop `drag_drop_install.py` directly into the Maya Viewport.**
-4. Click **Install** when prompted — it automatically installs `opencv-python` and `scipy` into the local `vendor/` folder (without touching Maya's built-in NumPy), creates a **GeoTracker** button on your active Shelf, and opens the tool.
+1. Download the latest release `.zip` from the [**Releases page**](https://github.com/StormvnCGi/maya-geotracker/releases).
+2. Unzip it to a permanent folder (e.g. `D:\MayaTools\maya-geotracker`) — **do not delete this folder after installing**.
+3. Open **Autodesk Maya 2022 – 2026** and select the Shelf tab where you want the button (e.g. `Custom`).
+4. **Drag and drop `drag_drop_install.py` directly into the Maya Viewport.**
+5. Click **Install** when prompted — it installs `opencv-python` and `scipy` into the local `vendor/` folder (without touching Maya's built-in NumPy), adds a **GeoTracker** Shelf button, and launches the tool.
 
-### Manual Launch (Script Editor - Python)
+### Manual Launch (Script Editor — Python)
 ```python
 import sys
-sys.path.insert(0, r"PATH/TO/maya_geotracker")
+sys.path.insert(0, r"D:\AI Tools\maya-geotracker")
 import maya_geotracker
 maya_geotracker.show()
 ```
@@ -41,20 +41,43 @@ maya_geotracker.show()
 
 ## Quick Workflow
 
-1. **Load Footage**: Click **Load Footage Sequence & Auto-Create Camera...** and pick any frame of your `.png`/`.jpg` sequence.
-2. **Pick or Create Mesh**: Select your own mesh (**From Selection**) or choose **Face Mask (Human Front)** / **Head (Human Base)** → **Create Mesh**.
-3. **Clean Wireframe**: Press `4` in the viewport, then adjust **Wire Dim / Opacity** (30%–50%).
-4. **Align with Pins**: Click **Activate Pin Tool** (green button), then:
-   - `LMB` on mesh & drag: place a pin and align it to the footage.
-   - `LMB` on existing pin & drag: refine pin position.
+1. **Set Scene FPS & Load Footage**: Choose your `Scene FPS` (default `25 fps`), then click **Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...** and pick your video or any frame of an image sequence.
+2. **Choose Track Mode**: Select **Track Object (Move Mesh)** or **Track Camera (Move Cam)**.
+3. **Pick or Create Mesh**: Select your own mesh (**From Selection**) or spawn **Face Mask (Human Front)** / **Head (Human Base)** via **Create Mesh**.
+4. **Clean Wireframe**: Press `4` in the viewport, then adjust **Wire Dim / Opacity** (30%–50%).
+5. **Align with Pins**: Click **Activate Pin Tool** (green button):
+   - `LMB` on mesh & drag: place a pin and align to footage.
+   - `LMB` on existing pin & drag: refine pin position (creates a gold Pin Keyframe).
    - `Shift + LMB` on pin: delete pin.
    - `Alt + Drag`: orbit/pan/zoom camera as usual.
-5. **Auto-Track**: Click **Track Fwd >>**, **<< Track Back**, or **+1 > / < -1**.
-6. **Eliminate Drift**: Fix a few frames with pins, then click **Refine Between Pin Keys (Bidirectional Zero-Drift)** and **Smooth Track (Keep Pin Keys)**.
+6. **Auto-Track & Refine**: Click **Track Fwd >>** / **<< Track Back**. Fix any drifted frames with pins, then click **Refine Between Pin Keys (Bidirectional Zero-Drift)** and **Smooth Track (Keep Pin Keys)**.
+
+---
+
+## Hướng dẫn cài đặt & sử dụng nhanh (Tiếng Việt)
+
+### Cài đặt 1-click (Maya 2022 – 2026)
+1. Vào trang [**Releases**](https://github.com/StormvnCGi/maya-geotracker/releases) tải file **`.zip`** bản mới nhất.
+2. Giải nén ra một thư mục cố định (ví dụ `D:\MayaTools\maya-geotracker`) — **không xóa thư mục này sau khi cài**.
+3. Mở **Autodesk Maya**, chọn tab **Shelf** muốn đặt nút (ví dụ `Custom`), rồi **kéo file `drag_drop_install.py` thả trực tiếp vào Viewport Maya**.
+4. Bấm **`Install`** khi hộp thoại hiện lên (cần có Internet lần đầu để tự cài `opencv-python` và `scipy` vào thư mục `vendor/` cục bộ). Nút **`GeoTracker`** sẽ tự tạo trên Shelf và mở tool ngay!
+
+### Quy trình sử dụng nhanh
+1. Chọn **`Scene FPS`** đúng với footage (mặc định `25 fps`) → bấm **`Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...`** để nạp video hoặc chuỗi ảnh (tool tự tạo camera, khớp tỷ lệ và đặt timeline).
+2. Chọn chế độ **`Track Object`** (di chuyển vật thể) hoặc **`Track Camera`** (di chuyển máy quay).
+3. Chọn mesh có sẵn (**`From Selection`**) hoặc tạo nhanh **`Face Mask (Human Front)` / `Head (Human Base)`** bằng nút **`Create Mesh`**.
+4. Bấm phím **`4`** (Wireframe), chỉnh thanh **`Wire Dim / Opacity`** khoảng 30%–50% cho dễ nhìn.
+5. Bấm **`Activate Pin Tool`** (nút xanh lá) → click kéo 4–6 Pin khớp mặt ở frame đầu → bấm **`Track Fwd >>`**.
+6. Nếu đoạn nào bị lệch, dừng ở frame đó kéo Pin chỉnh lại (sẽ hiện nút vàng ở mục `Pinned Frames` và vạch vàng trên Timeline Maya) → bấm **`Refine Between Pin Keys`** → cuối cùng bấm **`Smooth Track (Keep Pin Keys)`**.
+
+### Lưu ý khi gặp lỗi
+- **Báo `No module named 'cv2'`:** Kiểm tra xem thư mục `vendor/` đã nằm bên trong thư mục `maya-geotracker` chưa; nếu chưa, kéo lại `drag_drop_install.py` vào Viewport Maya (có kết nối Internet).
+
+---
 
 ## Requirements
-- Autodesk Maya 2022 – 2026 (PySide2 or PySide6)
-- `opencv-python<4.12` and `scipy<1.15` (auto-installed by `drag_drop_install.py`)
+- Autodesk Maya 2022 – 2026 (`PySide2` or `PySide6`)
+- `opencv-python<4.12` and `scipy<1.15` (auto-installed locally by `drag_drop_install.py`)
 
 ## License
 MIT License — see [LICENSE](LICENSE).
