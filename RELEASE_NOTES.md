@@ -1,5 +1,5 @@
-### What's New in v0.7.0
-- **Texture Builder (`Tab 5: Texture & Export`)**: Project color footage from the current frame — or blend all **Pin Keyframes** across multiple angles — directly onto your Target Mesh UVs (1K / 2K / 4K PNG/JPG/TIF) with automatic UV seam padding and 1-click **RedshiftStandardMaterial** assignment.
-- **1-Click Auto-Align Face (`Auto-Face` button)**: Uses OpenCV's built-in face & eye detectors to automatically position, size, and tilt `Head (Human Base)` or `Face Mask (Human Front)` onto the actor's face in the current frame.
-- **1-Click VFX Pipeline Export (`Tab 5`)**: Export Camera + Tracked Mesh directly to **Alembic (`.abc`)**, **FBX (`.fbx`)**, or **Nuke (`.chan`)** with exact vertical FOV (`vfov`).
-- **Zero-Regression Architecture**: All new v0.7.0 features are isolated into dedicated modules (`texture_builder.py`, `face_align.py`, `exporter.py`) with all existing pinning, masking, optics, and tracking features preserved.
+### What's New in v0.8.0
+- **Track Confidence Diagnostics & `Jump Worst Frame`**: Records per-frame Optical Flow inlier confidence during tracking; click **Jump Worst Frame** to jump straight to the weakest non-pinned frame so you know exactly where to place a corrective Pin Keyframe before running `Refine`.
+- **Mask-Aware Clean-Plate Texture Baking**: **Texture Builder** now automatically respects your **2D Occlusion Mask** (B&W or RGBA Alpha) when projecting footage onto UVs — letting multi-angle Pin Keyframes seamlessly fill in clean skin/surfaces behind foreground obstacles.
+- **3D Attach Locators (`null_*`) & 1-Click After Effects (`.ma`) Export (`Tab 5`)**: Create Live or World-Space Baked 3D Locators (`null_geoTrack_Pin*`) at every Pin's exact surface position, plus 1-click **After Effects (`.ma + null_*`)** export (clean baked Camera + `null_*` 3D Null layers ready for `File → Import` in AE) and automatic Pin Locator inclusion in Alembic/FBX exports for Houdini/Nuke/Unreal.
+- **Fast 2K/4K Texture Bake Engine**: Vectorized NumPy projection + 2D `cv2.remap` eliminates OpenCV's `SHRT_MAX` limit and bakes 2K textures in ~1.7 seconds.

@@ -208,6 +208,18 @@ def bake_texture_from_frames(
             if not np.any(in_bounds):
                 continue
 
+            # v0.8: Automatically reject pixels occluded by the 2D Occlusion Mask (clean-plate baking!)
+            if state.mask_2d_path:
+                occ_2d = tracker.load_2d_occlusion_mask(
+                    state.mask_2d_path, f, img_w, img_h, invert=state.mask_2d_invert
+                )
+                if occ_2d is not None:
+                    u_i = np.clip(np.round(u_p).astype(np.int32), 0, img_w - 1)
+                    v_i = np.clip(np.round(v_p).astype(np.int32), 0, img_h - 1)
+                    in_bounds = in_bounds & (occ_2d[v_i, u_i] == 0)
+                    if not np.any(in_bounds):
+                        continue
+
             front_indices = np.where(front_ok)[0][in_bounds]
             # Use 2D (tex_size, tex_size) maps for cv2.remap so dimension never exceeds OpenCV's 32767 SHRT_MAX limit!
             map_x = np.full((tex_size, tex_size), -1.0, dtype=np.float32)

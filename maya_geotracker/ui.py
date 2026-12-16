@@ -47,7 +47,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.7"
+    WINDOW_TITLE = "Maya GeoTracker v0.8"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -346,14 +346,19 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         tl.addWidget(self.refine_btn)
 
         smooth_row = QtWidgets.QHBoxLayout()
-        smooth_row.addWidget(QtWidgets.QLabel("Smooth Window:"))
+        smooth_row.addWidget(QtWidgets.QLabel("Smooth:"))
         self.smooth_win_spin = QtWidgets.QSpinBox()
         self.smooth_win_spin.setRange(3, 51)
         self.smooth_win_spin.setSingleStep(2)
         self.smooth_win_spin.setValue(5)
         smooth_row.addWidget(self.smooth_win_spin)
-        self.smooth_btn = QtWidgets.QPushButton("Smooth Track (Keep Pin Keys)")
+        self.smooth_btn = QtWidgets.QPushButton("Smooth Track")
+        self.worst_frame_btn = QtWidgets.QPushButton("Jump Worst Frame")
+        self.worst_frame_btn.setToolTip(
+            "Jump to the lowest-confidence tracked frame (fewest Optical Flow inliers) to place a corrective Pin Key"
+        )
         smooth_row.addWidget(self.smooth_btn, 1)
+        smooth_row.addWidget(self.worst_frame_btn)
         tl.addLayout(smooth_row)
 
         layout.addWidget(track_grp)
@@ -603,8 +608,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         tl.setSpacing(6)
 
         tex_desc = QtWidgets.QLabel(
-            "Project color footage back onto your tracked mesh UVs to create a clean unwrapped texture "
-            "(great for beauty cleanup, paint-out, and projection). Multi-frame blends all Pin Keyframes."
+            "Project color footage back onto your tracked mesh UVs (automatically respects your 2D Occlusion Mask "
+            "so multi-angle Pin Keyframes fill in clean-plate textures behind obstacles!)."
         )
         tex_desc.setWordWrap(True)
         tex_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
@@ -644,15 +649,38 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         exp_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
         el.addWidget(exp_desc)
 
-        exp_row = QtWidgets.QHBoxLayout()
-        self.exp_abc_btn = QtWidgets.QPushButton("Export Alembic (.abc)...")
-        self.exp_fbx_btn = QtWidgets.QPushButton("Export FBX (.fbx)...")
-        self.exp_chan_btn = QtWidgets.QPushButton("Export Nuke (.chan)...")
-        exp_row.addWidget(self.exp_abc_btn)
-        exp_row.addWidget(self.exp_fbx_btn)
-        exp_row.addWidget(self.exp_chan_btn)
-        el.addLayout(exp_row)
+        exp_grid = QtWidgets.QGridLayout()
+        exp_grid.setSpacing(5)
+        self.exp_abc_btn = QtWidgets.QPushButton("Alembic (.abc) — Houdini / Nuke")
+        self.exp_fbx_btn = QtWidgets.QPushButton("FBX (.fbx) — Houdini / Unreal")
+        self.exp_chan_btn = QtWidgets.QPushButton("Nuke Camera (.chan)")
+        self.exp_ae_btn = QtWidgets.QPushButton("After Effects (.ma + null_*)")
+        self.exp_ae_btn.setStyleSheet("background-color: #3e3a6e; color: white; font-weight: bold;")
+        exp_grid.addWidget(self.exp_abc_btn, 0, 0)
+        exp_grid.addWidget(self.exp_fbx_btn, 0, 1)
+        exp_grid.addWidget(self.exp_chan_btn, 1, 0)
+        exp_grid.addWidget(self.exp_ae_btn, 1, 1)
+        el.addLayout(exp_grid)
         layout.addWidget(exp_grp)
+
+        # --- 3. 3D Attach Locators from Pins (v0.8) ---
+        loc_grp = QtWidgets.QGroupBox("3. 3D Attach Locators from Pins (FX / Scars / Props)")
+        ll = QtWidgets.QVBoxLayout(loc_grp)
+        loc_desc = QtWidgets.QLabel(
+            "Create Maya 3D Locators at every Pin's exact surface position (great for attaching particles, "
+            "wounds, props, or exporting 3D nulls to Nuke / After Effects / Houdini)."
+        )
+        loc_desc.setWordWrap(True)
+        loc_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        ll.addWidget(loc_desc)
+
+        loc_row = QtWidgets.QHBoxLayout()
+        self.loc_live_btn = QtWidgets.QPushButton("Create Live Locators (Parented)")
+        self.loc_bake_btn = QtWidgets.QPushButton("Bake World-Space Locators")
+        loc_row.addWidget(self.loc_live_btn)
+        loc_row.addWidget(self.loc_bake_btn)
+        ll.addLayout(loc_row)
+        layout.addWidget(loc_grp)
 
         layout.addStretch()
         return tab
@@ -724,11 +752,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.stop_track_btn.clicked.connect(self._on_stop_tracking)
         self.refine_btn.clicked.connect(self._on_refine_between_pins)
         self.smooth_btn.clicked.connect(self._on_smooth_track)
+        self.worst_frame_btn.clicked.connect(self._on_jump_worst_frame)
 
         self.bake_tex_btn.clicked.connect(self._on_bake_texture)
         self.exp_abc_btn.clicked.connect(self._on_export_alembic)
         self.exp_fbx_btn.clicked.connect(self._on_export_fbx)
         self.exp_chan_btn.clicked.connect(self._on_export_nuke_chan)
+        self.exp_ae_btn.clicked.connect(self._on_export_after_effects)
+        self.loc_live_btn.clicked.connect(lambda: self._on_create_pin_locators(False))
+        self.loc_bake_btn.clicked.connect(lambda: self._on_create_pin_locators(True))
 
     # ------------------------------------------------------------------
     # Maya ScriptJobs & Scene Sync
@@ -1000,6 +1032,42 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         )
         self.state.last_status = msg
         self.state.notify()
+
+    def _on_export_after_effects(self):
+        out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export After Effects (.ma)", "geoTrack_for_AE.ma", "Maya ASCII (*.ma)"
+        )
+        if not out_path:
+            return
+        _ok, msg = exporter.export_after_effects_ma(
+            out_path, self.start_frame_spin.value(), self.end_frame_spin.value()
+        )
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_create_pin_locators(self, bake_world: bool):
+        _ok, msg = exporter.create_locators_from_pins(
+            bake_world_space=bake_world,
+            start_frame=self.start_frame_spin.value(),
+            end_frame=self.end_frame_spin.value(),
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_jump_worst_frame(self):
+        worst = self.state.get_worst_tracked_frame()
+        if worst is None:
+            self.state.last_status = "No tracked frame confidence data yet. Run Track Fwd / Track Back first."
+            self.state.notify()
+            return
+        f_num, inl, tot = worst
+        cmds.currentTime(f_num, edit=True)
+        self.state.last_status = (
+            f"Jumped to weakest tracked frame F{f_num} ({inl}/{tot} inliers) — adjust a Pin here then Refine!"
+        )
+        self.state.notify()
+        self._refresh_viewport()
 
     def _on_load_image_plane(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(

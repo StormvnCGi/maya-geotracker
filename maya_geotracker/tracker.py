@@ -783,6 +783,7 @@ def _solve_step_pose(
         pass
 
     R_next, _ = cv2.Rodrigues(rvec)
+    state.frame_confidence[int(frame_next)] = (int(len(inlier_idx)), int(len(good_obj)))
     return True, R_next, tvec, f_scale, int(len(inlier_idx)), (
         f"Tracked {frame_prev}->{frame_next} ({len(inlier_idx)}/{len(good_obj)} sharp features)"
     )

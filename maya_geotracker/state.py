@@ -57,6 +57,9 @@ class GeoTrackerState:
         self.lens_k2: float = 0.0
         self.track_focal_length: bool = False
 
+        # v0.8.0: Per-frame tracking confidence diagnostics: frame -> (inliers, total_features)
+        self.frame_confidence: Dict[int, Tuple[int, int]] = {}
+
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
         self._max_undo: int = 40
@@ -97,6 +100,19 @@ class GeoTrackerState:
 
     def get_pinned_frames(self) -> List[int]:
         return sorted(f for f, tmap in self.targets_by_frame.items() if tmap)
+
+    def get_worst_tracked_frame(self) -> Optional[Tuple[int, int, int]]:
+        """Return (frame, inliers, total) for the lowest-confidence non-pinned tracked frame, or None."""
+        pinned = set(self.get_pinned_frames())
+        candidates = [
+            (f, inl, tot)
+            for f, (inl, tot) in self.frame_confidence.items()
+            if f not in pinned and tot > 0
+        ]
+        if not candidates:
+            return None
+        # Rank by lowest inlier count (primary) and lowest inlier ratio (secondary)
+        return min(candidates, key=lambda item: (item[1], item[1] / float(max(1, item[2]))))
 
     def is_frame_pinned(self, frame: Optional[int] = None) -> bool:
         f = self.current_frame() if frame is None else int(frame)
