@@ -227,13 +227,86 @@ def apply_cv_pose(
     R_cv: np.ndarray,
     t_cv: np.ndarray,
     track_mode: str = "object",
+    locked_axes: Optional[dict] = None,
 ) -> str:
-    """Apply (R_cv, t_cv) to either mesh ('object' mode) or camera ('camera' mode). Returns animated node."""
+    """Apply (R_cv, t_cv) to either mesh ('object' mode) or camera ('camera' mode), respecting locked axes."""
+    if locked_axes is None:
+        from maya_geotracker.state import GeoTrackerState
+        locked_axes = GeoTrackerState.instance().locked_axes
+
+    animated_node = camera_transform if track_mode == "camera" else mesh_transform
+    saved_locked = {}
+    if locked_axes and any(locked_axes.values()):
+        for attr, is_locked in locked_axes.items():
+            if is_locked:
+                try:
+                    saved_locked[attr] = float(cmds.getAttr(f"{animated_node}.{attr}"))
+                except Exception:
+                    pass
+
+    # If TZ is locked in Object mode, rescale camera-space X/Y to keep 2D projection glued to footage
+    t_apply = t_cv.copy()
+    if track_mode == "object" and locked_axes and locked_axes.get("tz", False):
+        _R_old, t_old = get_object_to_cv_cam(mesh_transform, camera_transform)
+        z_old = float(t_old[2, 0])
+        z_new = float(t_apply[2, 0])
+        if z_old > 1e-4 and z_new > 1e-4:
+            ratio = z_old / z_new
+            t_apply[0, 0] *= ratio
+            t_apply[1, 0] *= ratio
+            t_apply[2, 0] = z_old
+
     if track_mode == "camera":
-        apply_cv_pose_to_camera(mesh_transform, camera_transform, R_cv, t_cv)
-        return camera_transform
-    apply_cv_pose_to_mesh(mesh_transform, camera_transform, R_cv, t_cv)
-    return mesh_transform
+        apply_cv_pose_to_camera(mesh_transform, camera_transform, R_cv, t_apply)
+    else:
+        apply_cv_pose_to_mesh(mesh_transform, camera_transform, R_cv, t_apply)
+
+    # Restore any axis explicitly locked by the user (e.g. Lock Tz to stop Z-pumping)
+    for attr, orig_val in saved_locked.items():
+        try:
+            cmds.setAttr(f"{animated_node}.{attr}", orig_val)
+        except Exception:
+            pass
+
+    return animated_node
+
+
+def center_geo_to_camera(mesh_transform: str, camera_transform: str) -> bool:
+    """Move `mesh_transform` directly to the center of `camera_transform`'s view (KeenTools Center Geo)."""
+    if not mesh_transform or not cmds.objExists(mesh_transform):
+        return False
+    if not camera_transform or not cmds.objExists(camera_transform):
+        return False
+
+    M_cam = get_world_matrix_col(camera_transform)
+    M_obj = get_world_matrix_col(mesh_transform)
+
+    # Estimate a sensible distance: keep current depth in front of camera if reasonable, else base on bbox
+    cam_pos = M_cam[:3, 3]
+    cam_fwd = -M_cam[:3, 2]  # Maya camera looks down -Z
+    cur_depth = float(np.dot(M_obj[:3, 3] - cam_pos, cam_fwd))
+
+    bb = cmds.exactWorldBoundingBox(mesh_transform)
+    max_dim = max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], 1.0)
+    if 3.0 <= cur_depth <= max_dim * 25.0:
+        dist = cur_depth
+    else:
+        dist = max(max_dim * 2.2, 20.0)
+
+    T_offset = np.eye(4, dtype=np.float64)
+    T_offset[2, 3] = -dist
+    M_target_world = M_cam @ T_offset
+
+    dag = get_dag_path(mesh_transform)
+    parent_inv = mmatrix_to_col_np(dag.exclusiveMatrixInverse())
+    M_local = parent_inv @ M_target_world
+
+    fn_xform = om2.MFnTransform(dag)
+    orig_scale = fn_xform.scale()
+    t_mat = om2.MTransformationMatrix(col_np_to_mmatrix(M_local))
+    t_mat.setScale(orig_scale, om2.MSpace.kTransform)
+    fn_xform.setTransformation(t_mat)
+    return True
 
 
 def project_local_point_to_vp(

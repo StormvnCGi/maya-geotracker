@@ -94,6 +94,64 @@ def _read_enhanced_gray(path: str) -> Optional[np.ndarray]:
     return _CLAHE.apply(gray)
 
 
+def resolve_mask_path_for_frame(mask_base_path: str, frame: int) -> Optional[str]:
+    """Resolve 2D occlusion mask path for `frame` (supports numbered sequences or a static mask)."""
+    if not mask_base_path:
+        return None
+    directory, filename = os.path.split(mask_base_path)
+    stem, ext = os.path.splitext(filename)
+    matches = list(re.finditer(r"(\d+)", stem))
+    if matches:
+        m = matches[-1]
+        pad = len(m.group(1))
+        num_str = f"{int(frame):0{pad}d}" if frame >= 0 else str(int(frame))
+        candidate = os.path.join(directory, stem[:m.start()] + num_str + stem[m.end():] + ext)
+        if os.path.isfile(candidate):
+            return candidate
+    return mask_base_path if os.path.isfile(mask_base_path) else None
+
+
+def load_2d_occlusion_mask(
+    mask_base_path: str,
+    frame: int,
+    img_w: int,
+    img_h: int,
+    invert: bool = False,
+) -> Optional[np.ndarray]:
+    """Load 2D mask as uint8 (255 = occluded/ignored, 0 = valid).
+
+    Supports BOTH:
+      - Standard B&W matte (white > 127 = occluded), AND
+      - RGBA PNG/TGA/TIF with Alpha channel (opaque alpha > 127 = occluded).
+    """
+    path = resolve_mask_path_for_frame(mask_base_path, frame)
+    if not path:
+        return None
+    raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        return None
+
+    # Use Alpha channel automatically if image has 4 channels and non-trivial alpha
+    if raw.ndim == 3 and raw.shape[2] == 4 and int(raw[:, :, 3].min()) < 250:
+        m = raw[:, :, 3]
+    elif raw.ndim == 3:
+        m = cv2.cvtColor(raw[:, :, :3], cv2.COLOR_BGR2GRAY)
+    else:
+        m = raw
+
+    # Normalize 16-bit/float masks to 8-bit
+    if m.dtype != np.uint8:
+        max_v = float(m.max()) if m.size else 1.0
+        scale = 255.0 / max_v if max_v > 0 else 1.0
+        m = np.clip(m * scale, 0, 255).astype(np.uint8)
+
+    if m.shape[1] != img_w or m.shape[0] != img_h:
+        m = cv2.resize(m, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+    if invert:
+        return np.where(m <= 127, 255, 0).astype(np.uint8)
+    return np.where(m > 127, 255, 0).astype(np.uint8)
+
+
 def get_image_plate_intrinsics(camera_transform: str, img_w: int, img_h: int) -> np.ndarray:
     """Compute exact 3x3 OpenCV intrinsic matrix K for the camera's image plate resolution."""
     cam_shapes = cmds.listRelatives(camera_transform, shapes=True, type="camera", fullPath=True) or []
@@ -144,8 +202,9 @@ def _build_mesh_mask(
     img_w: int,
     img_h: int,
     erode_px: int = 8,
+    excluded_faces: Optional[List[int]] = None,
 ) -> np.ndarray:
-    """Rasterize projected front-facing mesh silhouette into a binary uint8 mask."""
+    """Rasterize projected front-facing mesh silhouette into a binary uint8 mask (skipping excluded faces)."""
     mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
     fn_mesh = om2.MFnMesh(mesh_dag)
 
@@ -165,39 +224,64 @@ def _build_mesh_mask(
     v = np.where(valid, K_img[1, 1] * (pts_cv[1, :] / np.where(valid, z, 1.0)) + K_img[1, 2], -1000.0)
 
     mask = np.zeros((img_h, img_w), dtype=np.uint8)
-    _tri_counts, tri_verts = fn_mesh.getTriangles()
+    tri_counts, tri_verts = fn_mesh.getTriangles()
     tri_idx = np.array(tri_verts, dtype=np.int32).reshape(-1, 3)
 
     # Filter triangles whose 3 vertices are all in front of the camera
     tri_valid = valid[tri_idx[:, 0]] & valid[tri_idx[:, 1]] & valid[tri_idx[:, 2]]
+
+    # Surface Mask: exclude any triangle belonging to user-excluded polygon faces
+    if excluded_faces:
+        tri_face_ids = np.repeat(np.arange(len(tri_counts), dtype=np.int32), tri_counts)
+        excl_arr = np.array(excluded_faces, dtype=np.int32)
+        tri_valid = tri_valid & (~np.isin(tri_face_ids, excl_arr))
+
     tri_idx = tri_idx[tri_valid]
+    if len(tri_idx) == 0:
+        return mask
 
     polys = np.stack([
         np.stack([u[tri_idx[:, 0]], v[tri_idx[:, 0]]], axis=-1),
         np.stack([u[tri_idx[:, 1]], v[tri_idx[:, 1]]], axis=-1),
         np.stack([u[tri_idx[:, 2]], v[tri_idx[:, 2]]], axis=-1),
     ], axis=1)
-    # Only keep front-facing triangles (positive signed area in image coords)
     dx1 = polys[:, 1, 0] - polys[:, 0, 0]
     dy1 = polys[:, 1, 1] - polys[:, 0, 1]
     dx2 = polys[:, 2, 0] - polys[:, 0, 0]
     dy2 = polys[:, 2, 1] - polys[:, 0, 1]
     area = dx1 * dy2 - dy1 * dx2
-    # Fill all projected triangles regardless of winding, then erode silhouette margin
     polys_int = np.round(polys[np.abs(area) > 0.5]).astype(np.int32)
-    if len(polys_int) > 0:
-        cv2.fillPoly(mask, list(polys_int), 255)
+    for tri in polys_int:
+        cv2.fillConvexPoly(mask, tri, 255)
 
-    # Erode silhouette boundary so background edges are never picked as features
     if erode_px > 0:
         ksize = erode_px * 2 + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
         eroded = cv2.erode(mask, kernel)
-        # Only use eroded mask if mesh isn't tiny
         if cv2.countNonZero(eroded) > 200:
             mask = eroded
 
     return mask
+
+
+def _prepare_3d_blockers(occlusion_meshes: List[str], mesh_transform: str, M_cam_world: np.ndarray):
+    """Precompute MFnMesh & ray-transform matrices for active 3D occlusion blocker meshes."""
+    blockers = []
+    for b_name in occlusion_meshes:
+        if not b_name or b_name == mesh_transform or not cmds.objExists(b_name):
+            continue
+        try:
+            b_dag = camera_utils.get_mesh_shape_dag(b_name)
+            fn_b = om2.MFnMesh(b_dag)
+            M_b_world = camera_utils.mmatrix_to_col_np(b_dag.inclusiveMatrix())
+            M_b_inv = camera_utils.mmatrix_to_col_np(b_dag.inclusiveMatrixInverse())
+            M_cam_to_b = M_b_inv @ M_cam_world
+            orig_b = M_cam_to_b[:3, 3]
+            orig_fp = om2.MFloatPoint(float(orig_b[0]), float(orig_b[1]), float(orig_b[2]))
+            blockers.append((fn_b, M_cam_to_b, M_b_world, orig_fp))
+        except Exception:
+            continue
+    return blockers
 
 
 def sample_feature_mesh_points(
@@ -206,18 +290,21 @@ def sample_feature_mesh_points(
     gray_img: np.ndarray,
     K_img: np.ndarray,
     max_features: int = 320,
+    excluded_faces: Optional[List[int]] = None,
+    occ_mask_2d: Optional[np.ndarray] = None,
+    occlusion_meshes: Optional[List[str]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Detect high-contrast visual corners inside the mesh mask and raycast them onto the 3D mesh.
-
-    Falls back to/augments with visible mesh vertices if the image region has very low texture.
-
-    Returns:
-        (obj_pts (M, 3) in scaled object space, img_pts (M, 2) in OpenCV image pixels)
-    """
+    """Detect high-contrast visual corners inside the unmasked mesh silhouette and raycast onto 3D mesh."""
     img_h, img_w = gray_img.shape[:2]
-    mask = _build_mesh_mask(mesh_transform, camera_transform, K_img, img_w, img_h, erode_px=8)
+    mask = _build_mesh_mask(
+        mesh_transform, camera_transform, K_img, img_w, img_h,
+        erode_px=8, excluded_faces=excluded_faces,
+    )
 
-    # Detect Shi-Tomasi corners strictly inside the mesh mask
+    # 2D Occlusion Mask: zero out masked/occluded pixels before corner detection
+    if occ_mask_2d is not None:
+        mask[occ_mask_2d > 0] = 0
+
     corners = cv2.goodFeaturesToTrack(
         gray_img,
         maxCorners=max_features,
@@ -230,9 +317,9 @@ def sample_feature_mesh_points(
 
     obj_pts: List[List[float]] = []
     img_pts: List[List[float]] = []
+    excluded_set = set(excluded_faces) if excluded_faces else set()
 
     if corners is not None and len(corners) > 0:
-        # Sub-pixel corner refinement for crisp lock
         criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 25, 0.01)
         corners = cv2.cornerSubPix(gray_img, corners, (5, 5), (-1, -1), criteria)
 
@@ -241,21 +328,23 @@ def sample_feature_mesh_points(
         scale = camera_utils.get_mesh_scale(mesh_transform)
 
         M_cam_world = camera_utils.get_world_matrix_col(camera_transform)
+        M_mesh_world = camera_utils.mmatrix_to_col_np(mesh_dag.inclusiveMatrix())
         M_mesh_inv = camera_utils.mmatrix_to_col_np(mesh_dag.inclusiveMatrixInverse())
-        # Transform from Maya camera space directly to mesh local space
         M_cam_to_local = M_mesh_inv @ M_cam_world
 
+        cam_origin_world = M_cam_world[:3, 3]
         cam_origin_local = M_cam_to_local[:3, 3]
         local_origin_fp = om2.MFloatPoint(
             float(cam_origin_local[0]), float(cam_origin_local[1]), float(cam_origin_local[2])
         )
+
+        blockers = _prepare_3d_blockers(occlusion_meshes or [], mesh_transform, M_cam_world)
 
         fx, fy = K_img[0, 0], K_img[1, 1]
         cx, cy = K_img[0, 2], K_img[1, 2]
 
         for pt in corners.reshape(-1, 2):
             u, v = float(pt[0]), float(pt[1])
-            # OpenCV camera ray -> Maya camera ray (+X, -Y, -Z)
             ray_maya_cam = np.array([(u - cx) / fx, -(v - cy) / fy, -1.0], dtype=np.float64)
             ray_local = M_cam_to_local[:3, :3] @ ray_maya_cam
             norm = float(np.linalg.norm(ray_local))
@@ -274,8 +363,37 @@ def sample_feature_mesh_points(
             hit_pt, hit_param, hit_face, *_ = hit
             if hit_face < 0 or hit_param <= 0.0:
                 continue
+            if excluded_set and hit_face in excluded_set:
+                continue
 
-            # Reject grazing angles using face normal
+            # 3D Occlusion Blocker check (reject if any blocker mesh is closer to camera along this ray)
+            if blockers:
+                hit_world = (M_mesh_world @ np.array([hit_pt.x, hit_pt.y, hit_pt.z, 1.0]))[:3]
+                target_world_dist = float(np.linalg.norm(hit_world - cam_origin_world))
+                occluded_3d = False
+                for fn_b, M_cam_to_b, M_b_world, b_orig_fp in blockers:
+                    b_dir = M_cam_to_b[:3, :3] @ ray_maya_cam
+                    b_norm = float(np.linalg.norm(b_dir))
+                    if b_norm < 1e-8:
+                        continue
+                    b_dir /= b_norm
+                    b_hit = fn_b.closestIntersection(
+                        b_orig_fp,
+                        om2.MFloatVector(float(b_dir[0]), float(b_dir[1]), float(b_dir[2])),
+                        om2.MSpace.kObject,
+                        1e6,
+                        False,
+                    )
+                    if b_hit is not None:
+                        bh_pt, bh_param, bh_face, *_ = b_hit
+                        if bh_face >= 0 and bh_param > 0.0:
+                            bh_world = (M_b_world @ np.array([bh_pt.x, bh_pt.y, bh_pt.z, 1.0]))[:3]
+                            if float(np.linalg.norm(bh_world - cam_origin_world)) < target_world_dist - 1e-3:
+                                occluded_3d = True
+                                break
+                if occluded_3d:
+                    continue
+
             try:
                 face_n = fn_mesh.getPolygonNormal(hit_face, om2.MSpace.kObject)
                 face_n.normalize()
@@ -296,8 +414,7 @@ def sample_feature_mesh_points(
             ])
             img_pts.append([u, v])
 
-    # Fallback to visible mesh vertices if texture corners were too sparse
-    if len(obj_pts) < 25:
+    if len(obj_pts) < 25 and not excluded_set and occ_mask_2d is None:
         v_obj, v_img = sample_visible_mesh_points(
             mesh_transform, camera_transform, K_img, img_w, img_h, max_points=120
         )
@@ -450,11 +567,24 @@ def _solve_step_pose(
     K_prev = get_image_plate_intrinsics(camera_transform, img_w, img_h)
     R_prev, t_prev = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
+    state = GeoTrackerState.instance()
+    occ_prev = (
+        load_2d_occlusion_mask(state.mask_2d_path, frame_prev, img_w, img_h, invert=state.mask_2d_invert)
+        if state.mask_2d_path else None
+    )
+
     obj_pts, img_pts_prev = sample_feature_mesh_points(
-        mesh_transform, camera_transform, gray_prev, K_prev, max_features=320
+        mesh_transform,
+        camera_transform,
+        gray_prev,
+        K_prev,
+        max_features=320,
+        excluded_faces=state.excluded_faces,
+        occ_mask_2d=occ_prev,
+        occlusion_meshes=state.occlusion_meshes,
     )
     if len(obj_pts) < 6:
-        return False, None, None, 0, f"Frame {frame_prev}->{frame_next}: Too few features ({len(obj_pts)})."
+        return False, None, None, 0, f"Frame {frame_prev}->{frame_next}: Too few unmasked features ({len(obj_pts)})."
 
     p0 = img_pts_prev.reshape(-1, 1, 2).astype(np.float32)
     lk_params = dict(
@@ -477,6 +607,21 @@ def _solve_step_pose(
     # Relax FB threshold slightly if motion blur is heavy
     if int(np.sum(good_mask)) < 10:
         good_mask = (st_fwd.flatten() == 1) & (st_bwd.flatten() == 1) & (fb_err < 2.0)
+
+    # Reject tracked points that moved INTO a 2D occluded mask region on frame_next
+    if state.mask_2d_path:
+        occ_next = load_2d_occlusion_mask(
+            state.mask_2d_path, frame_next, img_w, img_h, invert=state.mask_2d_invert
+        )
+        if occ_next is not None:
+            pts_next_2d = p1.reshape(-1, 2)
+            for idx_pt in range(len(good_mask)):
+                if not good_mask[idx_pt]:
+                    continue
+                ux = int(round(pts_next_2d[idx_pt, 0]))
+                vy = int(round(pts_next_2d[idx_pt, 1]))
+                if 0 <= ux < img_w and 0 <= vy < img_h and occ_next[vy, ux] > 0:
+                    good_mask[idx_pt] = False
 
     good_obj = obj_pts[good_mask]
     good_img_next = p1.reshape(-1, 2)[good_mask].astype(np.float64)

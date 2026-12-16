@@ -341,6 +341,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
                     view.refresh(False, True)
                     return
 
+                state.push_undo()
                 self._snapshot_riding_pins_to_frame(K, height)
                 self._dragging_pin_id = hit_pin_id
                 state.active_pin_id = hit_pin_id
@@ -355,9 +356,10 @@ class GeoTrackerPinContext(omui2.MPxContext):
                 state.notify()
                 return
 
+            state.push_undo()
             self._snapshot_riding_pins_to_frame(K, height)
             ray_x, ray_y = camera_utils.vp_to_ray(vp_x, vp_y, K, height)
-            pin = state.add_pin(local_pos, ray_x, ray_y)
+            pin = state.add_pin(local_pos, ray_x, ray_y, record_undo=False)
             self._dragging_pin_id = pin.pin_id
             state.last_status = f"Placed Pin P{pin.pin_id}. Drag to align with footage."
             state.notify()

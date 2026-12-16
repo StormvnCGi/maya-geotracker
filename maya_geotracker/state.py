@@ -1,6 +1,7 @@
-"""Shared state container for Maya GeoTracker with scene persistence & Object/Camera track modes."""
+"""Shared state container for Maya GeoTracker v0.5 (scene persistence, masks, axis locks, undo/redo)."""
 
 from dataclasses import dataclass
+import copy
 import json
 from typing import Callable, Dict, List, Optional, Tuple
 import maya.cmds as cmds
@@ -9,6 +10,7 @@ import maya.api.OpenMayaAnim as oma2
 
 OVERLAY_NODE_TYPE = "geoTrackerOverlay"
 PERSIST_ATTR_NAME = "geoTrackerSessionJson"
+AXIS_NAMES = ("tx", "ty", "tz", "rx", "ry", "rz")
 
 
 @dataclass
@@ -42,6 +44,18 @@ class GeoTrackerState:
         self.cancel_tracking: bool = False
         self.last_mean_error: float = 0.0
         self.last_status: str = "Ready. Load footage/video or pick a mesh & camera."
+
+        # v0.5.0: Surface Mask, 2D Mask, 3D Occlusion Blockers, Lock Axis, Undo/Redo
+        self.excluded_faces: List[int] = []
+        self.mask_2d_path: str = ""
+        self.mask_2d_invert: bool = False
+        self.occlusion_meshes: List[str] = []
+        self.locked_axes: Dict[str, bool] = {a: False for a in AXIS_NAMES}
+
+        self._undo_stack: List[dict] = []
+        self._redo_stack: List[dict] = []
+        self._max_undo: int = 40
+
         self._listeners: List[Callable[[], None]] = []
 
     @classmethod
@@ -93,13 +107,106 @@ class GeoTrackerState:
         f = self.current_frame() if frame is None else int(frame)
         self.targets_by_frame.setdefault(f, {})[pin_id] = (float(ray_x), float(ray_y))
 
+    # ------------------------------------------------------------------
+    # Undo / Redo for Pins & Pose
+    # ------------------------------------------------------------------
+
+    def _capture_snapshot(self) -> dict:
+        target = self.active_target_node()
+        cur_f = self.current_frame()
+        pose = None
+        if target and cmds.objExists(target):
+            try:
+                pose = {a: float(cmds.getAttr(f"{target}.{a}")) for a in AXIS_NAMES}
+            except Exception:
+                pose = None
+        return {
+            "frame": cur_f,
+            "target_node": target,
+            "pose": pose,
+            "next_pin_id": self._next_pin_id,
+            "pins": [Pin(p.pin_id, p.local_pos, p.error_px) for p in self.pins],
+            "targets_by_frame": copy.deepcopy(self.targets_by_frame),
+        }
+
+    def _restore_snapshot(self, snap: dict) -> None:
+        self.pins = [Pin(p.pin_id, p.local_pos, p.error_px) for p in snap["pins"]]
+        self.targets_by_frame = copy.deepcopy(snap["targets_by_frame"])
+        self._next_pin_id = int(snap["next_pin_id"])
+        self.active_pin_id = None
+        self.hover_pin_id = None
+
+        target = snap.get("target_node") or self.active_target_node()
+        pose = snap.get("pose")
+        snap_f = snap.get("frame")
+        if target and pose and cmds.objExists(target):
+            try:
+                if snap_f is not None and snap_f != self.current_frame():
+                    cmds.currentTime(snap_f, edit=True)
+                for a, val in pose.items():
+                    cmds.setAttr(f"{target}.{a}", val)
+                if self.auto_keyframe:
+                    cmds.setKeyframe(target, attribute=list(AXIS_NAMES))
+                    is_pin = self.is_frame_pinned(self.current_frame())
+                    cmds.keyframe(
+                        target,
+                        attribute=list(AXIS_NAMES),
+                        time=(self.current_frame(), self.current_frame()),
+                        edit=True,
+                        tickDrawSpecial=is_pin,
+                    )
+            except Exception:
+                pass
+        self.save_to_scene()
+        self.notify()
+
+    def push_undo(self) -> None:
+        """Save current pins + pose onto the Undo stack before a modifying operation."""
+        self._undo_stack.append(self._capture_snapshot())
+        if len(self._undo_stack) > self._max_undo:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    def undo(self) -> bool:
+        if not self._undo_stack:
+            return False
+        self._redo_stack.append(self._capture_snapshot())
+        snap = self._undo_stack.pop()
+        self._restore_snapshot(snap)
+        self.last_status = f"Undo (remaining: {len(self._undo_stack)})"
+        self.notify()
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo_stack:
+            return False
+        self._undo_stack.append(self._capture_snapshot())
+        snap = self._redo_stack.pop()
+        self._restore_snapshot(snap)
+        self.last_status = f"Redo (remaining: {len(self._redo_stack)})"
+        self.notify()
+        return True
+
+    # ------------------------------------------------------------------
+    # Pin Operations
+    # ------------------------------------------------------------------
+
     def add_pin(
         self,
         local_pos: Tuple[float, float, float],
         ray_x: float,
         ray_y: float,
         frame: Optional[int] = None,
+        record_undo: bool = True,
     ) -> Pin:
+        if record_undo:
+            self.push_undo()
         f = self.current_frame() if frame is None else int(frame)
         pin = Pin(
             pin_id=self._next_pin_id,
@@ -119,9 +226,11 @@ class GeoTrackerState:
                 return p
         return None
 
-    def remove_pin(self, pin_id: int) -> bool:
+    def remove_pin(self, pin_id: int, record_undo: bool = True) -> bool:
         for i, p in enumerate(self.pins):
             if p.pin_id == pin_id:
+                if record_undo:
+                    self.push_undo()
                 self.pins.pop(i)
                 for f in list(self.targets_by_frame.keys()):
                     self.targets_by_frame[f].pop(pin_id, None)
@@ -136,16 +245,31 @@ class GeoTrackerState:
                 return True
         return False
 
-    def clear_frame_targets(self, frame: Optional[int] = None) -> None:
-        """Unpin the current frame (keeps 3D pins on the mesh for other frames)."""
+    def clear_frame_targets(self, frame: Optional[int] = None, delete_maya_key: bool = False) -> None:
+        """Unpin the current frame (optionally deleting the Maya transform keyframe at that frame)."""
+        self.push_undo()
         f = self.current_frame() if frame is None else int(frame)
         self.targets_by_frame.pop(f, None)
         self.last_mean_error = 0.0
+
+        target = self.active_target_node()
+        if target and cmds.objExists(target):
+            try:
+                if delete_maya_key:
+                    cmds.cutKey(target, attribute=list(AXIS_NAMES), time=(f, f), clear=True)
+                else:
+                    cmds.keyframe(
+                        target, attribute=list(AXIS_NAMES), time=(f, f), edit=True, tickDrawSpecial=False
+                    )
+            except Exception:
+                pass
         self.save_to_scene()
         self.notify()
 
     def clear_pins(self) -> None:
         """Remove all 3D pins and all per-frame targets."""
+        if self.pins or self.targets_by_frame:
+            self.push_undo()
         self.pins.clear()
         self.targets_by_frame.clear()
         self.active_pin_id = None
@@ -158,12 +282,12 @@ class GeoTrackerState:
         self.clear_pins()
 
     # ------------------------------------------------------------------
-    # Scene Persistence (stores pins & settings inside the Maya .ma/.mb)
+    # Scene Persistence (stores pins, masks, axis locks inside Maya .ma/.mb)
     # ------------------------------------------------------------------
 
     def to_dict(self) -> dict:
         return {
-            "version": 1,
+            "version": 2,
             "mesh_transform": self.mesh_transform,
             "camera_transform": self.camera_transform,
             "track_mode": self.track_mode,
@@ -176,6 +300,11 @@ class GeoTrackerState:
                 str(frame): {str(pid): list(xy) for pid, xy in tmap.items()}
                 for frame, tmap in self.targets_by_frame.items()
             },
+            "excluded_faces": list(self.excluded_faces),
+            "mask_2d_path": self.mask_2d_path,
+            "mask_2d_invert": bool(self.mask_2d_invert),
+            "occlusion_meshes": list(self.occlusion_meshes),
+            "locked_axes": {a: bool(self.locked_axes.get(a, False)) for a in AXIS_NAMES},
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -205,34 +334,41 @@ class GeoTrackerState:
                 for pid_str, xy in tmap.items()
             }
 
+        self.excluded_faces = [int(i) for i in payload.get("excluded_faces", [])]
+        self.mask_2d_path = str(payload.get("mask_2d_path", "") or "")
+        self.mask_2d_invert = bool(payload.get("mask_2d_invert", False))
+        self.occlusion_meshes = [
+            m for m in payload.get("occlusion_meshes", []) if m and cmds.objExists(m)
+        ]
+        saved_locks = payload.get("locked_axes", {})
+        self.locked_axes = {a: bool(saved_locks.get(a, False)) for a in AXIS_NAMES}
+
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
         self.active_pin_id = None
         self.hover_pin_id = None
+        self._undo_stack.clear()
+        self._redo_stack.clear()
 
-    def _get_or_create_overlay_node(self, create: bool = False) -> Optional[str]:
+    def _get_or_create_storage_node(self, create: bool = False) -> Optional[str]:
+        """Use a native Maya `network` node for storage so saved pins NEVER turn into unknownDag."""
         try:
-            nodes = cmds.ls(type=OVERLAY_NODE_TYPE) or []
-            if nodes:
-                return nodes[0]
+            existing = cmds.ls(f"*.{PERSIST_ATTR_NAME}", objectsOnly=True) or []
+            # Prefer a native network node if one already exists
+            for n in existing:
+                if cmds.nodeType(n) == "network":
+                    return n
             if not create:
-                return None
-            if OVERLAY_NODE_TYPE not in (cmds.allNodeTypes() or []):
-                return None
-            shape = cmds.createNode(OVERLAY_NODE_TYPE, name="geoTrackerOverlayShape")
-            parent = cmds.listRelatives(shape, parent=True, fullPath=True)
-            if parent:
-                try:
-                    cmds.rename(parent[0], "geoTrackerOverlay")
-                except Exception:
-                    pass
-            return shape
+                return existing[0] if existing else None
+            node = cmds.createNode("network", name="geoTrackerSessionData")
+            return node
         except Exception:
             return None
 
     def save_to_scene(self) -> bool:
-        """Persist current pins, targets, and settings into the Maya scene's overlay node."""
-        node = self._get_or_create_overlay_node(create=bool(self.pins))
+        """Persist current pins, masks, locks, and settings into a native Maya network node."""
+        need_node = bool(self.pins or self.excluded_faces or self.mask_2d_path or self.occlusion_meshes)
+        node = self._get_or_create_storage_node(create=need_node)
         if not node or not cmds.objExists(node):
             return False
         try:
@@ -245,22 +381,31 @@ class GeoTrackerState:
             return False
 
     def load_from_scene(self) -> bool:
-        """Restore saved GeoTracker pins & settings from the currently open Maya scene."""
-        node = self._get_or_create_overlay_node(create=False)
-        if not node or not cmds.objExists(node):
-            return False
-        if not cmds.attributeQuery(PERSIST_ATTR_NAME, node=node, exists=True):
-            return False
+        """Restore saved GeoTracker pins, masks, and settings from any node (including legacy unknownDag)."""
         try:
-            raw = cmds.getAttr(f"{node}.{PERSIST_ATTR_NAME}") or ""
-            if not raw.strip():
-                return False
-            payload = json.loads(raw)
-            self.from_dict(payload)
-            self.last_status = (
-                f"Restored {len(self.pins)} pin(s) across {len(self.get_pinned_frames())} keyframe(s) from scene."
-            )
-            self.notify()
-            return True
+            candidates = cmds.ls(f"*.{PERSIST_ATTR_NAME}", objectsOnly=True) or []
         except Exception:
+            candidates = []
+        if not candidates:
             return False
+
+        # Prefer native network node first, then overlay/unknownDag fallback (for v0.4 scenes!)
+        candidates.sort(key=lambda n: 0 if cmds.nodeType(n) == "network" else 1)
+        for node in candidates:
+            try:
+                raw = cmds.getAttr(f"{node}.{PERSIST_ATTR_NAME}") or ""
+                if not raw.strip():
+                    continue
+                payload = json.loads(raw)
+                self.from_dict(payload)
+                # Migrate legacy unknownDag data onto a native network node automatically
+                if cmds.nodeType(node) != "network":
+                    self.save_to_scene()
+                self.last_status = (
+                    f"Restored {len(self.pins)} pin(s) across {len(self.get_pinned_frames())} keyframe(s) from scene."
+                )
+                self.notify()
+                return True
+            except Exception:
+                continue
+        return False

@@ -14,7 +14,7 @@ import maya.cmds as cmds
 import maya.OpenMayaUI as omui
 import maya.api.OpenMayaUI as omui2
 
-from maya_geotracker.state import GeoTrackerState
+from maya_geotracker.state import GeoTrackerState, AXIS_NAMES
 from maya_geotracker import camera_utils, pnp_solver, display_utils, tracker, mesh_presets
 
 
@@ -30,12 +30,12 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.4"
+    WINDOW_TITLE = "Maya GeoTracker v0.5"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.setMinimumWidth(430)
+        self.setMinimumWidth(440)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
         self.state = GeoTrackerState.instance()
@@ -104,9 +104,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         setup_layout.addWidget(QtWidgets.QLabel("Quick Preset:"), 5, 0)
         self.preset_combo = QtWidgets.QComboBox()
         self.preset_combo.addItems(mesh_presets.PRESET_NAMES)
-        self.create_preset_btn = QtWidgets.QPushButton("Create Mesh")
+        preset_btns = QtWidgets.QHBoxLayout()
+        preset_btns.setSpacing(4)
+        self.create_preset_btn = QtWidgets.QPushButton("Create")
+        self.center_geo_btn = QtWidgets.QPushButton("Center Geo")
+        self.center_geo_btn.setToolTip("Move target mesh to center of camera view (KeenTools Center Geo)")
+        preset_btns.addWidget(self.create_preset_btn)
+        preset_btns.addWidget(self.center_geo_btn)
         setup_layout.addWidget(self.preset_combo, 5, 1)
-        setup_layout.addWidget(self.create_preset_btn, 5, 2)
+        setup_layout.addLayout(preset_btns, 5, 2)
 
         root.addWidget(setup_grp)
 
@@ -168,16 +174,40 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         pin_layout.addLayout(cb_row)
 
         solve_row = QtWidgets.QHBoxLayout()
-        self.prev_pin_frame_btn = QtWidgets.QPushButton("< Pin Key")
-        self.next_pin_frame_btn = QtWidgets.QPushButton("Pin Key >")
-        self.solve_btn = QtWidgets.QPushButton("Solve Now")
-        self.keyframe_btn = QtWidgets.QPushButton("Keyframe")
+        self.undo_btn = QtWidgets.QPushButton("Undo")
+        self.undo_btn.setFixedWidth(48)
+        self.redo_btn = QtWidgets.QPushButton("Redo")
+        self.redo_btn.setFixedWidth(48)
+        self.prev_pin_frame_btn = QtWidgets.QPushButton("< Pin")
+        self.next_pin_frame_btn = QtWidgets.QPushButton("Pin >")
+        self.del_pin_key_btn = QtWidgets.QPushButton("Del Key")
+        self.del_pin_key_btn.setToolTip("Delete Pin Keyframe & Maya transform key at current frame")
+        self.solve_btn = QtWidgets.QPushButton("Solve")
+        self.keyframe_btn = QtWidgets.QPushButton("Key Mesh")
+        solve_row.addWidget(self.undo_btn)
+        solve_row.addWidget(self.redo_btn)
         solve_row.addWidget(self.prev_pin_frame_btn)
         solve_row.addWidget(self.next_pin_frame_btn)
+        solve_row.addWidget(self.del_pin_key_btn)
         solve_row.addStretch()
         solve_row.addWidget(self.solve_btn)
         solve_row.addWidget(self.keyframe_btn)
         pin_layout.addLayout(solve_row)
+
+        # Lock Axis row (Tx/Ty/Tz, Rx/Ry/Rz)
+        lock_row = QtWidgets.QHBoxLayout()
+        lock_row.setSpacing(6)
+        lock_lbl = QtWidgets.QLabel("Lock Axis:")
+        lock_lbl.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+        lock_row.addWidget(lock_lbl)
+        self.lock_cbs = {}
+        for axis in AXIS_NAMES:
+            cb = QtWidgets.QCheckBox(axis.upper())
+            cb.setChecked(self.state.locked_axes.get(axis, False))
+            self.lock_cbs[axis] = cb
+            lock_row.addWidget(cb)
+        lock_row.addStretch()
+        pin_layout.addLayout(lock_row)
 
         # Visual Pin Keyframes bar (clickable frame pills so you always see which frames are pinned!)
         keys_bar_row = QtWidgets.QHBoxLayout()
@@ -224,8 +254,64 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         root.addWidget(pin_grp)
 
-        # --- 4. Auto-Tracking & Refinement ---
-        track_grp = QtWidgets.QGroupBox("4. Auto-Track (Optical Flow) & Smooth")
+        # --- 4. Masks & Occlusion (v0.5) ---
+        mask_grp = QtWidgets.QGroupBox("4. Masks & Occlusion (Exclude Eyes / Mouth / Obstacles)")
+        mask_layout = QtWidgets.QGridLayout(mask_grp)
+        mask_layout.setSpacing(5)
+
+        mask_layout.addWidget(QtWidgets.QLabel("Surface Mask:"), 0, 0)
+        surf_row = QtWidgets.QHBoxLayout()
+        surf_row.setSpacing(4)
+        self.excl_faces_btn = QtWidgets.QPushButton("Exclude Selected Faces")
+        self.sel_excl_btn = QtWidgets.QPushButton("Select")
+        self.sel_excl_btn.setFixedWidth(48)
+        self.clear_excl_btn = QtWidgets.QPushButton("Clear")
+        self.clear_excl_btn.setFixedWidth(44)
+        self.excl_count_lbl = QtWidgets.QLabel("0 faces")
+        self.excl_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        surf_row.addWidget(self.excl_faces_btn)
+        surf_row.addWidget(self.sel_excl_btn)
+        surf_row.addWidget(self.clear_excl_btn)
+        surf_row.addWidget(self.excl_count_lbl)
+        mask_layout.addLayout(surf_row, 0, 1, 1, 2)
+
+        mask_layout.addWidget(QtWidgets.QLabel("2D Mask:"), 1, 0)
+        mask2d_row = QtWidgets.QHBoxLayout()
+        mask2d_row.setSpacing(4)
+        self.mask2d_edit = QtWidgets.QLineEdit()
+        self.mask2d_edit.setReadOnly(True)
+        self.mask2d_edit.setPlaceholderText("None (white = occluded)")
+        self.load_mask2d_btn = QtWidgets.QPushButton("Load...")
+        self.load_mask2d_btn.setFixedWidth(52)
+        self.inv_mask2d_cb = QtWidgets.QCheckBox("Inv")
+        self.inv_mask2d_cb.setToolTip("Invert 2D mask (black = occluded)")
+        self.clear_mask2d_btn = QtWidgets.QPushButton("X")
+        self.clear_mask2d_btn.setFixedWidth(24)
+        mask2d_row.addWidget(self.mask2d_edit, 1)
+        mask2d_row.addWidget(self.load_mask2d_btn)
+        mask2d_row.addWidget(self.inv_mask2d_cb)
+        mask2d_row.addWidget(self.clear_mask2d_btn)
+        mask_layout.addLayout(mask2d_row, 1, 1, 1, 2)
+
+        mask_layout.addWidget(QtWidgets.QLabel("3D Blockers:"), 2, 0)
+        occ3d_row = QtWidgets.QHBoxLayout()
+        occ3d_row.setSpacing(4)
+        self.occ3d_edit = QtWidgets.QLineEdit()
+        self.occ3d_edit.setReadOnly(True)
+        self.occ3d_edit.setPlaceholderText("None (add 3D hand / mic / glasses meshes)")
+        self.add_occ3d_btn = QtWidgets.QPushButton("Add Sel")
+        self.add_occ3d_btn.setFixedWidth(56)
+        self.clear_occ3d_btn = QtWidgets.QPushButton("Clear")
+        self.clear_occ3d_btn.setFixedWidth(44)
+        occ3d_row.addWidget(self.occ3d_edit, 1)
+        occ3d_row.addWidget(self.add_occ3d_btn)
+        occ3d_row.addWidget(self.clear_occ3d_btn)
+        mask_layout.addLayout(occ3d_row, 2, 1, 1, 2)
+
+        root.addWidget(mask_grp)
+
+        # --- 5. Auto-Tracking & Refinement ---
+        track_grp = QtWidgets.QGroupBox("5. Auto-Track (Optical Flow) & Smooth")
         track_layout = QtWidgets.QVBoxLayout(track_grp)
         track_layout.setSpacing(6)
 
@@ -304,6 +390,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.sync_gate_btn.clicked.connect(self._on_sync_gate)
         self.pick_mesh_btn.clicked.connect(self._on_pick_mesh)
         self.create_preset_btn.clicked.connect(self._on_create_preset)
+        self.center_geo_btn.clicked.connect(self._on_center_geo)
         self.mode_obj_rb.toggled.connect(self._on_track_mode_changed)
         self.active_cam_btn.clicked.connect(self._on_pick_active_cam)
         self.cam_combo.currentTextChanged.connect(self._on_camera_changed)
@@ -319,12 +406,27 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.auto_solve_cb.toggled.connect(lambda c: setattr(self.state, "auto_solve", c))
         self.auto_key_cb.toggled.connect(lambda c: setattr(self.state, "auto_keyframe", c))
         self.est_focal_cb.toggled.connect(lambda c: setattr(self.state, "estimate_focal", c))
+        self.undo_btn.clicked.connect(self._on_undo)
+        self.redo_btn.clicked.connect(self._on_redo)
         self.prev_pin_frame_btn.clicked.connect(lambda: self._jump_pin_frame(-1))
         self.next_pin_frame_btn.clicked.connect(lambda: self._jump_pin_frame(1))
+        self.del_pin_key_btn.clicked.connect(self._on_delete_pin_key)
         self.solve_btn.clicked.connect(self._on_solve_now)
         self.keyframe_btn.clicked.connect(self._on_keyframe_mesh)
         self.clear_frame_pins_btn.clicked.connect(self._on_clear_frame_pins)
         self.clear_all_pins_btn.clicked.connect(self._on_clear_all_pins)
+
+        for axis, cb in self.lock_cbs.items():
+            cb.toggled.connect(lambda checked, a=axis: self._on_lock_axis_toggled(a, checked))
+
+        self.excl_faces_btn.clicked.connect(self._on_exclude_selected_faces)
+        self.sel_excl_btn.clicked.connect(self._on_select_excluded_faces)
+        self.clear_excl_btn.clicked.connect(self._on_clear_excluded_faces)
+        self.load_mask2d_btn.clicked.connect(self._on_load_mask_2d)
+        self.inv_mask2d_cb.toggled.connect(self._on_invert_mask_2d)
+        self.clear_mask2d_btn.clicked.connect(self._on_clear_mask_2d)
+        self.add_occ3d_btn.clicked.connect(self._on_add_occ_3d)
+        self.clear_occ3d_btn.clicked.connect(self._on_clear_occ_3d)
 
         self.sync_range_btn.clicked.connect(self._sync_timeline_range)
         self.track_back_btn.clicked.connect(self._on_track_backward)
@@ -446,15 +548,19 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.end_frame_spin.setValue(end)
 
     def _on_pick_mesh(self):
-        sel = cmds.ls(selection=True, transforms=True) or []
+        sel = cmds.ls(selection=True, objectsOnly=True) or []
         for node in sel:
+            if cmds.nodeType(node) == "mesh":
+                parents = cmds.listRelatives(node, parent=True) or []
+                node = parents[0] if parents else node
             shapes = cmds.listRelatives(node, shapes=True, type="mesh") or []
             if shapes:
                 self.state.mesh_transform = node
+                self.state.save_to_scene()
                 self.state.last_status = f"Target Mesh set to: {node}"
                 self.state.notify()
                 return
-        self.state.last_status = "Please select a polygon mesh transform first."
+        self.state.last_status = "Please select a polygon mesh (or its faces) first."
         self.state.notify()
 
     def _on_pick_active_cam(self):
@@ -492,6 +598,146 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = f"Created preset '{preset_name}' -> {mesh} in front of {cam}."
         self.state.notify()
         self._refresh_viewport()
+
+    def _on_center_geo(self):
+        mesh = self.state.mesh_transform
+        cam = self.state.camera_transform
+        if not mesh or not cmds.objExists(mesh) or not cam or not cmds.objExists(cam):
+            self.state.last_status = "Select a valid Target Mesh and Camera first."
+            self.state.notify()
+            return
+        self.state.push_undo()
+        if camera_utils.center_geo_to_camera(mesh, cam):
+            self.state.last_status = f"Centered '{mesh}' in front of '{cam}'."
+            self.state.notify()
+            self._refresh_viewport()
+
+    # --- Undo / Redo / Lock Axis / Mask handlers ---
+    def _on_undo(self):
+        if self.state.undo():
+            self._refresh_viewport()
+
+    def _on_redo(self):
+        if self.state.redo():
+            self._refresh_viewport()
+
+    def _on_delete_pin_key(self):
+        cur_f = self.state.current_frame()
+        self.state.clear_frame_targets(cur_f, delete_maya_key=True)
+        self.state.last_status = f"Deleted Pin Keyframe & Maya key at frame {cur_f}."
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_lock_axis_toggled(self, axis: str, checked: bool):
+        self.state.locked_axes[axis] = bool(checked)
+        self.state.save_to_scene()
+        locked = [a.upper() for a, v in self.state.locked_axes.items() if v]
+        self.state.last_status = f"Locked axes: {', '.join(locked) if locked else 'None'}"
+        self.status_label.setText(self.state.last_status)
+
+    def _on_exclude_selected_faces(self):
+        sel = cmds.ls(selection=True, flatten=True) or []
+        face_items = [item for item in sel if ".f[" in item]
+        if not face_items:
+            self.state.last_status = "Select polygon faces (F11) on the target mesh first."
+            self.state.notify()
+            return
+
+        # Auto-set Target Mesh from selected faces if not set yet!
+        mesh = self.state.mesh_transform
+        if not mesh or not cmds.objExists(mesh):
+            first_node = face_items[0].split(".f[")[0]
+            if cmds.nodeType(first_node) == "mesh":
+                parents = cmds.listRelatives(first_node, parent=True) or []
+                first_node = parents[0] if parents else first_node
+            if cmds.objExists(first_node):
+                self.state.mesh_transform = first_node
+                mesh = first_node
+
+        face_ids = set(self.state.excluded_faces)
+        added = 0
+        for item in face_items:
+            node_part = item.split(".f[")[0]
+            parent_part = (cmds.listRelatives(node_part, parent=True) or [None])[0] if cmds.objExists(node_part) else None
+            if node_part == mesh or parent_part == mesh:
+                try:
+                    fid = int(item.split(".f[")[1].rstrip("]"))
+                    if fid not in face_ids:
+                        face_ids.add(fid)
+                        added += 1
+                except ValueError:
+                    pass
+
+        self.state.excluded_faces = sorted(face_ids)
+        self.state.save_to_scene()
+        self.state.last_status = (
+            f"Surface Mask ({mesh}): excluded +{added} face(s) (total {len(self.state.excluded_faces)})."
+        )
+        self.state.notify()
+
+    def _on_select_excluded_faces(self):
+        mesh = self.state.mesh_transform
+        if not mesh or not cmds.objExists(mesh) or not self.state.excluded_faces:
+            self.state.last_status = "No excluded faces to select."
+            self.state.notify()
+            return
+        comps = [f"{mesh}.f[{fid}]" for fid in self.state.excluded_faces]
+        cmds.select(comps, replace=True)
+        self.state.last_status = f"Selected {len(comps)} excluded face(s) on {mesh}."
+        self.state.notify()
+
+    def _on_clear_excluded_faces(self):
+        self.state.excluded_faces = []
+        self.state.save_to_scene()
+        self.state.last_status = "Cleared Surface Mask (all faces active)."
+        self.state.notify()
+
+    def _on_load_mask_2d(self):
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select 2D Occlusion Mask Image or Sequence",
+            "",
+            "Images (*.png *.jpg *.jpeg *.tif *.tiff *.exr *.tga);;All Files (*.*)",
+        )
+        if not file_path:
+            return
+        self.state.mask_2d_path = file_path
+        self.state.save_to_scene()
+        self.state.last_status = f"Loaded 2D Mask: {os.path.basename(file_path)}"
+        self.state.notify()
+
+    def _on_invert_mask_2d(self, checked: bool):
+        self.state.mask_2d_invert = bool(checked)
+        self.state.save_to_scene()
+
+    def _on_clear_mask_2d(self):
+        self.state.mask_2d_path = ""
+        self.state.save_to_scene()
+        self.state.last_status = "Cleared 2D Occlusion Mask."
+        self.state.notify()
+
+    def _on_add_occ_3d(self):
+        sel = cmds.ls(selection=True, transforms=True) or []
+        added = 0
+        for node in sel:
+            if node == self.state.mesh_transform:
+                continue
+            shapes = cmds.listRelatives(node, shapes=True, type="mesh") or []
+            if shapes and node not in self.state.occlusion_meshes:
+                self.state.occlusion_meshes.append(node)
+                added += 1
+        self.state.save_to_scene()
+        if added:
+            self.state.last_status = f"Added {added} 3D Blocker mesh(es): {', '.join(self.state.occlusion_meshes)}"
+        else:
+            self.state.last_status = "Select a polygon mesh (other than Target Mesh) to add as 3D Blocker."
+        self.state.notify()
+
+    def _on_clear_occ_3d(self):
+        self.state.occlusion_meshes = []
+        self.state.save_to_scene()
+        self.state.last_status = "Cleared 3D Occlusion Blockers."
+        self.state.notify()
 
     def _on_load_image_plane(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -724,7 +970,22 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mode_cam_rb.setChecked(self.state.track_mode == "camera")
         self.mode_obj_rb.blockSignals(False)
         self.mode_cam_rb.blockSignals(False)
-        self.keyframe_btn.setText("Keyframe Cam" if self.state.track_mode == "camera" else "Keyframe Mesh")
+        self.keyframe_btn.setText("Key Cam" if self.state.track_mode == "camera" else "Key Mesh")
+        self.undo_btn.setEnabled(self.state.can_undo())
+        self.redo_btn.setEnabled(self.state.can_redo())
+
+        for axis, cb in self.lock_cbs.items():
+            cb.blockSignals(True)
+            cb.setChecked(self.state.locked_axes.get(axis, False))
+            cb.blockSignals(False)
+
+        self.excl_count_lbl.setText(f"{len(self.state.excluded_faces)} faces")
+        self.mask2d_edit.setText(os.path.basename(self.state.mask_2d_path) if self.state.mask_2d_path else "")
+        self.inv_mask2d_cb.blockSignals(True)
+        self.inv_mask2d_cb.setChecked(self.state.mask_2d_invert)
+        self.inv_mask2d_cb.blockSignals(False)
+        self.occ3d_edit.setText(", ".join(self.state.occlusion_meshes))
+
         self._update_gate_indicator()
 
         self.toggle_tool_btn.blockSignals(True)
@@ -802,6 +1063,22 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.error_label.setText(f"F{cur_f} | 0 pins | Pin Keys: {len(pinned_frames)}")
 
         self.status_label.setText(self.state.last_status)
+
+    def keyPressEvent(self, event):
+        mods = event.modifiers()
+        if mods & QtCore.Qt.ControlModifier:
+            if event.key() == QtCore.Qt.Key_Z:
+                if mods & QtCore.Qt.ShiftModifier:
+                    self._on_redo()
+                else:
+                    self._on_undo()
+                event.accept()
+                return
+            if event.key() == QtCore.Qt.Key_Y:
+                self._on_redo()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event):
         self.state.remove_listener(self._refresh_ui)
