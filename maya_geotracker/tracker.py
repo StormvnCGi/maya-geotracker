@@ -23,7 +23,7 @@ import maya.cmds as cmds
 import maya.api.OpenMaya as om2
 import maya.api.OpenMayaUI as omui2
 
-from maya_geotracker.state import GeoTrackerState
+import maya_geotracker.state as state_mod
 from maya_geotracker import camera_utils
 
 
@@ -567,7 +567,7 @@ def _solve_step_pose(
     K_prev = get_image_plate_intrinsics(camera_transform, img_w, img_h)
     R_prev, t_prev = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     occ_prev = (
         load_2d_occlusion_mask(state.mask_2d_path, frame_prev, img_w, img_h, invert=state.mask_2d_invert)
         if state.mask_2d_path else None
@@ -705,7 +705,7 @@ def track_range(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[bool, str]:
     """Track `state.mesh_transform` from `start_frame` to `end_frame` (forward or backward)."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
     cam = state.camera_transform
 
@@ -784,7 +784,7 @@ def refine_between_pin_keyframes(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[bool, str]:
     """Eliminate drift between every consecutive pair of Pin Keyframes via Forward + Backward SLERP blend."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
     cam = state.camera_transform
 
@@ -931,7 +931,7 @@ def smooth_mesh_animation(
     win = max(3, min(win, n if n % 2 == 1 else n - 1))
     poly = min(2, win - 1)
 
-    pinned = set(GeoTrackerState.instance().get_pinned_frames()) if preserve_pinned_frames else set()
+    pinned = set(state_mod.GeoTrackerState.instance().get_pinned_frames()) if preserve_pinned_frames else set()
     attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
 
     for attr in attrs:

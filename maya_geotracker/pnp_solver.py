@@ -6,7 +6,7 @@ import cv2
 from scipy.optimize import least_squares
 import maya.cmds as cmds
 
-from maya_geotracker.state import GeoTrackerState
+import maya_geotracker.state as state_mod
 from maya_geotracker import camera_utils
 
 
@@ -187,7 +187,7 @@ def solve_pose_and_focal(
 
 def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
     """Solve pose (and optionally focal length) for the current frame's pinned targets."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     cur_f = state.current_frame()
     targets = state.targets_by_frame.get(cur_f, {})
     active_pins = [p for p in state.pins if p.pin_id in targets]
