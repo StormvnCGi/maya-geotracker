@@ -28,6 +28,86 @@ from maya_geotracker import camera_utils
 
 
 _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+_LK_WIN_SIZE = (25, 25)
+_LK_MAX_LEVEL = 4
+
+# Pre-analyzed CLAHE grayscale frame cache: (image_plane_base_path, frame) -> gray (np.ndarray)
+_ANALYSIS_CACHE: Dict[Tuple[str, int], np.ndarray] = {}
+
+
+def clear_analysis_cache() -> None:
+    """Free all pre-analyzed CLAHE frames from memory."""
+    _ANALYSIS_CACHE.clear()
+
+
+def get_analysis_cache_count() -> int:
+    return len(_ANALYSIS_CACHE)
+
+
+def _get_frame_gray_and_pyramid(
+    image_plane: str, frame: int
+) -> Tuple[Optional[np.ndarray], None, Optional[str]]:
+    """Fetch CLAHE-enhanced grayscale frame from cache if analyzed, otherwise load on demand."""
+    base_key = cmds.getAttr(f"{image_plane}.imageName") or image_plane
+    cache_key = (base_key, int(frame))
+    cached = _ANALYSIS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached, None, None
+
+    path = resolve_image_path_for_frame(image_plane, frame)
+    if not path:
+        return None, None, f"Missing image file for frame {frame}."
+    gray = _read_enhanced_gray(path)
+    if gray is None:
+        return None, None, f"Failed to read image: {path}"
+    return gray, None, None
+
+
+def analyze_range(
+    start_frame: int,
+    end_frame: int,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[bool, str]:
+    """Pre-read footage and apply CLAHE into RAM cache for rapid Track & Refine (zero disk I/O)."""
+    state = state_mod.GeoTrackerState.instance()
+    cam = state.camera_transform
+    if not cam or not cmds.objExists(cam):
+        return False, "Select a valid Camera first."
+    img_plane = get_camera_image_plane(cam)
+    if not img_plane:
+        return False, f"No Image Plane found on camera '{cam}'."
+
+    f0, f1 = min(int(start_frame), int(end_frame)), max(int(start_frame), int(end_frame))
+    frames = list(range(f0, f1 + 1))
+    base_key = cmds.getAttr(f"{img_plane}.imageName") or img_plane
+
+    state.tracking_active = True
+    state.cancel_tracking = False
+    state.notify()
+
+    loaded = 0
+    try:
+        for idx, f in enumerate(frames):
+            if state.cancel_tracking:
+                return True, f"Analyze stopped ({loaded} frames cached)."
+            cache_key = (base_key, f)
+            if cache_key not in _ANALYSIS_CACHE:
+                path = resolve_image_path_for_frame(img_plane, f)
+                if not path:
+                    return False, f"Missing image file for frame {f}."
+                gray = _read_enhanced_gray(path)
+                if gray is None:
+                    return False, f"Failed to read image: {path}"
+                _ANALYSIS_CACHE[cache_key] = gray
+            loaded += 1
+            if progress_cb:
+                progress_cb(idx + 1, len(frames), f"Analyzing frame {f} ({idx + 1}/{len(frames)})...")
+    finally:
+        state.tracking_active = False
+        state.cancel_tracking = False
+        state.notify()
+
+    return True, f"Analyzed & cached {loaded} frame(s) ({f0}..{f1}) — Track & Refine are now accelerated!"
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +373,7 @@ def sample_feature_mesh_points(
     excluded_faces: Optional[List[int]] = None,
     occ_mask_2d: Optional[np.ndarray] = None,
     occlusion_meshes: Optional[List[str]] = None,
+    dist_coeffs: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Detect high-contrast visual corners inside the unmasked mesh silhouette and raycast onto 3D mesh."""
     img_h, img_w = gray_img.shape[:2]
@@ -345,7 +426,8 @@ def sample_feature_mesh_points(
 
         for pt in corners.reshape(-1, 2):
             u, v = float(pt[0]), float(pt[1])
-            ray_maya_cam = np.array([(u - cx) / fx, -(v - cy) / fy, -1.0], dtype=np.float64)
+            rx_u, ry_u = camera_utils.undistort_pixel_to_ray(u, v, K_img, dist_coeffs)
+            ray_maya_cam = np.array([rx_u, -ry_u, -1.0], dtype=np.float64)
             ray_local = M_cam_to_local[:3, :3] @ ray_maya_cam
             norm = float(np.linalg.norm(ray_local))
             if norm < 1e-8:
@@ -517,20 +599,49 @@ def _refine_pose_robust_lm(
     tvec_init: np.ndarray,
     rvec_prev: np.ndarray,
     tvec_prev: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Refine PnP pose with Soft-L1 (Huber-like) loss + subtle Z-depth stabilization."""
-    x0 = np.concatenate([rvec_init.reshape(3), tvec_init.reshape(3)])
+    dist_coeffs: Optional[np.ndarray] = None,
+    estimate_focal_step: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Refine PnP pose (and optional per-frame zoom focal scale) with Soft-L1 loss."""
     rp = rvec_prev.reshape(3)
     tp = tvec_prev.reshape(3)
+
+    if estimate_focal_step:
+        x0 = np.concatenate([rvec_init.reshape(3), tvec_init.reshape(3), [1.0]])
+
+        def residuals(params: np.ndarray) -> np.ndarray:
+            rv = params[:3]
+            tv = params[3:6]
+            f_sc = float(np.clip(params[6], 0.92, 1.08))
+            K_t = K.copy()
+            K_t[0, 0] *= f_sc
+            K_t[1, 1] *= f_sc
+            proj, _ = cv2.projectPoints(
+                obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K_t, dist_coeffs
+            )
+            reproj = (proj.reshape(-1, 2) - img_pts).flatten()
+            reg = np.array([
+                (tv[2] - tp[2]) * 0.2,
+                (rv[0] - rp[0]) * 0.25,
+                (rv[1] - rp[1]) * 0.25,
+                (rv[2] - rp[2]) * 0.25,
+                (f_sc - 1.0) * 1.5,
+            ], dtype=np.float64)
+            return np.concatenate([reproj, reg])
+
+        res = least_squares(residuals, x0, method="trf", loss="soft_l1", f_scale=1.0, max_nfev=45)
+        f_scale = float(np.clip(res.x[6], 0.92, 1.08))
+        return res.x[:3].reshape(3, 1), res.x[3:6].reshape(3, 1), f_scale
+
+    x0 = np.concatenate([rvec_init.reshape(3), tvec_init.reshape(3)])
 
     def residuals(params: np.ndarray) -> np.ndarray:
         rv = params[:3]
         tv = params[3:6]
         proj, _ = cv2.projectPoints(
-            obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K, None
+            obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K, dist_coeffs
         )
         reproj = (proj.reshape(-1, 2) - img_pts).flatten()
-        # Very gentle Z-depth damping prevents depth pumping on smooth faces
         reg = np.array([
             (tv[2] - tp[2]) * 0.15,
             (rv[0] - rp[0]) * 0.25,
@@ -540,7 +651,7 @@ def _refine_pose_robust_lm(
         return np.concatenate([reproj, reg])
 
     res = least_squares(residuals, x0, method="trf", loss="soft_l1", f_scale=1.0, max_nfev=40)
-    return res.x[:3].reshape(3, 1), res.x[3:6].reshape(3, 1)
+    return res.x[:3].reshape(3, 1), res.x[3:6].reshape(3, 1), 1.0
 
 
 def _solve_step_pose(
@@ -554,12 +665,13 @@ def _solve_step_pose(
     ransac_reproj_px: float = 1.8,
     override_prev_pose: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     track_mode: str = "object",
-) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray], int, str]:
-    """Compute next-frame (R_next, t_next) using Feature-Guided LK Flow + RANSAC + Robust LM."""
+    pyr_prev: Optional[list] = None,
+    pyr_next: Optional[list] = None,
+) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray], float, int, str]:
+    """Compute next-frame (R_next, t_next, focal_scale) using Feature-Guided LK Flow + RANSAC + Robust LM."""
     img_h, img_w = gray_prev.shape[:2]
 
     cmds.currentTime(frame_prev, edit=True)
-    # Apply explicit chained pose AFTER currentTime so old Maya animation curves never overwrite it!
     if override_prev_pose is not None:
         camera_utils.apply_cv_pose(
             mesh_transform, camera_transform, override_prev_pose[0], override_prev_pose[1], track_mode=track_mode
@@ -568,6 +680,7 @@ def _solve_step_pose(
     R_prev, t_prev = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
     state = state_mod.GeoTrackerState.instance()
+    dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
     occ_prev = (
         load_2d_occlusion_mask(state.mask_2d_path, frame_prev, img_w, img_h, invert=state.mask_2d_invert)
         if state.mask_2d_path else None
@@ -582,33 +695,32 @@ def _solve_step_pose(
         excluded_faces=state.excluded_faces,
         occ_mask_2d=occ_prev,
         occlusion_meshes=state.occlusion_meshes,
+        dist_coeffs=dist_coeffs,
     )
     if len(obj_pts) < 6:
-        return False, None, None, 0, f"Frame {frame_prev}->{frame_next}: Too few unmasked features ({len(obj_pts)})."
+        return False, None, None, 1.0, 0, f"Frame {frame_prev}->{frame_next}: Too few unmasked features ({len(obj_pts)})."
 
     p0 = img_pts_prev.reshape(-1, 1, 2).astype(np.float32)
     lk_params = dict(
-        winSize=(25, 25),
-        maxLevel=4,
+        winSize=_LK_WIN_SIZE,
+        maxLevel=_LK_MAX_LEVEL,
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 35, 0.005),
     )
 
     p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(gray_prev, gray_next, p0, None, **lk_params)
     if p1 is None or st_fwd is None:
-        return False, None, None, 0, f"Frame {frame_prev}->{frame_next}: Optical flow failed."
+        return False, None, None, 1.0, 0, f"Frame {frame_prev}->{frame_next}: Optical flow failed."
 
     p0_back, st_bwd, _ = cv2.calcOpticalFlowPyrLK(gray_next, gray_prev, p1, None, **lk_params)
     if p0_back is None or st_bwd is None:
-        return False, None, None, 0, f"Frame {frame_prev}->{frame_next}: Backward flow failed."
+        return False, None, None, 1.0, 0, f"Frame {frame_prev}->{frame_next}: Backward flow failed."
 
     fb_err = np.linalg.norm((p0 - p0_back).reshape(-1, 2), axis=1)
     good_mask = (st_fwd.flatten() == 1) & (st_bwd.flatten() == 1) & (fb_err < fb_threshold_px)
 
-    # Relax FB threshold slightly if motion blur is heavy
     if int(np.sum(good_mask)) < 10:
         good_mask = (st_fwd.flatten() == 1) & (st_bwd.flatten() == 1) & (fb_err < 2.0)
 
-    # Reject tracked points that moved INTO a 2D occluded mask region on frame_next
     if state.mask_2d_path:
         occ_next = load_2d_occlusion_mask(
             state.mask_2d_path, frame_next, img_w, img_h, invert=state.mask_2d_invert
@@ -627,7 +739,7 @@ def _solve_step_pose(
     good_img_next = p1.reshape(-1, 2)[good_mask].astype(np.float64)
 
     if len(good_obj) < 6:
-        return False, None, None, len(good_obj), (
+        return False, None, None, 1.0, len(good_obj), (
             f"Frame {frame_prev}->{frame_next}: Only {len(good_obj)} consistent features."
         )
 
@@ -641,7 +753,7 @@ def _solve_step_pose(
         good_obj,
         good_img_next,
         K_next,
-        None,
+        dist_coeffs,
         rvec=rvec_prev.copy(),
         tvec=tvec_prev.copy(),
         useExtrinsicGuess=True,
@@ -651,11 +763,12 @@ def _solve_step_pose(
         flags=cv2.SOLVEPNP_ITERATIVE,
     )
     if not ok or inliers is None or len(inliers) < 4:
-        return False, None, None, 0, f"Frame {frame_prev}->{frame_next}: PnP RANSAC failed."
+        return False, None, None, 1.0, 0, f"Frame {frame_prev}->{frame_next}: PnP RANSAC failed."
 
     inlier_idx = inliers.flatten()
+    f_scale = 1.0
     try:
-        rvec, tvec = _refine_pose_robust_lm(
+        rvec, tvec, f_scale = _refine_pose_robust_lm(
             good_obj[inlier_idx],
             good_img_next[inlier_idx],
             K_next,
@@ -663,14 +776,29 @@ def _solve_step_pose(
             tvec,
             rvec_prev,
             tvec_prev,
+            dist_coeffs=dist_coeffs,
+            estimate_focal_step=bool(state.track_focal_length),
         )
     except Exception:
         pass
 
     R_next, _ = cv2.Rodrigues(rvec)
-    return True, R_next, tvec, int(len(inlier_idx)), (
+    return True, R_next, tvec, f_scale, int(len(inlier_idx)), (
         f"Tracked {frame_prev}->{frame_next} ({len(inlier_idx)}/{len(good_obj)} sharp features)"
     )
+
+
+def _apply_and_key_focal_scale(camera_transform: str, f_scale: float, frame: int) -> None:
+    if abs(f_scale - 1.0) <= 1e-5:
+        return
+    cam_shapes = cmds.listRelatives(camera_transform, shapes=True, type="camera", fullPath=True) or []
+    if not cam_shapes:
+        return
+    cam_s = cam_shapes[0]
+    old_fl = float(cmds.getAttr(f"{cam_s}.focalLength"))
+    new_fl = float(np.clip(old_fl * f_scale, 8.0, 400.0))
+    cmds.setAttr(f"{cam_s}.focalLength", new_fl)
+    cmds.setKeyframe(cam_s, attribute="focalLength", time=frame, value=new_fl)
 
 
 def track_step(
@@ -681,12 +809,24 @@ def track_step(
     frame_prev: int,
     frame_next: int,
     track_mode: str = "object",
+    pyr_prev: Optional[list] = None,
+    pyr_next: Optional[list] = None,
 ) -> Tuple[bool, int, str]:
-    ok, R_next, t_next, n_inliers, msg = _solve_step_pose(
-        mesh_transform, camera_transform, gray_prev, gray_next, frame_prev, frame_next
+    ok, R_next, t_next, f_scale, n_inliers, msg = _solve_step_pose(
+        mesh_transform,
+        camera_transform,
+        gray_prev,
+        gray_next,
+        frame_prev,
+        frame_next,
+        track_mode=track_mode,
+        pyr_prev=pyr_prev,
+        pyr_next=pyr_next,
     )
     if not ok or R_next is None or t_next is None:
         return False, n_inliers, msg
+    if state_mod.GeoTrackerState.instance().track_focal_length:
+        _apply_and_key_focal_scale(camera_transform, f_scale, frame_next)
     animated_node = camera_utils.apply_cv_pose(
         mesh_transform, camera_transform, R_next, t_next, track_mode=track_mode
     )
@@ -725,13 +865,14 @@ def track_range(
     target_node = state.active_target_node()
     cmds.currentTime(start_frame, edit=True)
     cmds.setKeyframe(target_node, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+    if state.track_focal_length:
+        cam_shapes = cmds.listRelatives(cam, shapes=True, type="camera", fullPath=True) or []
+        if cam_shapes:
+            cmds.setKeyframe(cam_shapes[0], attribute="focalLength", time=start_frame)
 
-    prev_path = resolve_image_path_for_frame(img_plane, frames[0])
-    if not prev_path:
-        return False, f"Cannot find image file for frame {frames[0]}."
-    gray_prev = _read_enhanced_gray(prev_path)
+    gray_prev, pyr_prev, err_msg = _get_frame_gray_and_pyramid(img_plane, frames[0])
     if gray_prev is None:
-        return False, f"Failed to read image: {prev_path}"
+        return False, err_msg or f"Cannot read frame {frames[0]}."
 
     state.tracking_active = True
     state.cancel_tracking = False
@@ -747,14 +888,14 @@ def track_range(
             f_prev = frames[i]
             f_next = frames[i + 1]
 
-            next_path = resolve_image_path_for_frame(img_plane, f_next)
-            if not next_path:
-                return False, f"Stopped: missing image file for frame {f_next}."
-            gray_next = _read_enhanced_gray(next_path)
+            gray_next, pyr_next, err_msg = _get_frame_gray_and_pyramid(img_plane, f_next)
             if gray_next is None:
-                return False, f"Stopped: failed to read image {next_path}."
+                return False, f"Stopped: {err_msg}"
 
-            ok, _inliers, msg = track_step(mesh, cam, gray_prev, gray_next, f_prev, f_next, track_mode=mode)
+            ok, _inliers, msg = track_step(
+                mesh, cam, gray_prev, gray_next, f_prev, f_next,
+                track_mode=mode, pyr_prev=pyr_prev, pyr_next=pyr_next,
+            )
             state.last_status = msg
             if progress_cb:
                 progress_cb(i + 1, total_steps, msg)
@@ -763,7 +904,7 @@ def track_range(
                 return False, msg
 
             tracked_count += 1
-            gray_prev = gray_next
+            gray_prev, pyr_prev = gray_next, pyr_next
             try:
                 omui2.M3dView.active3dView().refresh(False, True)
             except Exception:
@@ -820,16 +961,15 @@ def refine_between_pin_keyframes(
             if span <= 1:
                 continue
 
-            # Preload enhanced grayscale frames for this segment
+            # Fetch (gray, pyramid) from Analyze cache (instant!) or load once for this segment
             grays: Dict[int, np.ndarray] = {}
+            pyrs: Dict[int, list] = {}
             for f in range(f_start, f_end + 1):
-                p = resolve_image_path_for_frame(img_plane, f)
-                if not p:
-                    return False, f"Missing image for frame {f}."
-                g = _read_enhanced_gray(p)
+                g, pyr, err_msg = _get_frame_gray_and_pyramid(img_plane, f)
                 if g is None:
-                    return False, f"Failed to read image {p}."
+                    return False, err_msg or f"Missing image for frame {f}."
                 grays[f] = g
+                pyrs[f] = pyr
 
             # 1. Forward pass: f_start -> f_end - 1 (explicitly chaining prev pose so old keys never overwrite)
             mode = state.track_mode
@@ -837,9 +977,10 @@ def refine_between_pin_keyframes(
             for f in range(f_start, f_end - 1):
                 if state.cancel_tracking:
                     return True, "Refine cancelled."
-                ok, R_n, t_n, _inl, msg = _solve_step_pose(
+                ok, R_n, t_n, _fsc, _inl, msg = _solve_step_pose(
                     mesh, cam, grays[f], grays[f + 1], f, f + 1,
                     override_prev_pose=fwd_poses[f], track_mode=mode,
+                    pyr_prev=pyrs[f], pyr_next=pyrs[f + 1],
                 )
                 if not ok or R_n is None or t_n is None:
                     return False, f"Forward refine failed at {f}->{f+1}: {msg}"
@@ -853,9 +994,10 @@ def refine_between_pin_keyframes(
             for f in range(f_end, f_start + 1, -1):
                 if state.cancel_tracking:
                     return True, "Refine cancelled."
-                ok, R_n, t_n, _inl, msg = _solve_step_pose(
+                ok, R_n, t_n, _fsc, _inl, msg = _solve_step_pose(
                     mesh, cam, grays[f], grays[f - 1], f, f - 1,
                     override_prev_pose=bwd_poses[f], track_mode=mode,
+                    pyr_prev=pyrs[f], pyr_next=pyrs[f - 1],
                 )
                 if not ok or R_n is None or t_n is None:
                     return False, f"Backward refine failed at {f}->{f-1}: {msg}"

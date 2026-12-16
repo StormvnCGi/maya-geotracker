@@ -17,6 +17,22 @@ import maya.api.OpenMayaUI as omui2
 MAYA_TO_CV_CAM = np.diag([1.0, -1.0, -1.0, 1.0])
 
 
+def get_dist_coeffs(k1: float = 0.0, k2: float = 0.0) -> Optional[np.ndarray]:
+    """Return OpenCV 4-element radial distortion vector [k1, k2, 0, 0], or None if undistorted."""
+    if abs(float(k1)) < 1e-7 and abs(float(k2)) < 1e-7:
+        return None
+    return np.array([float(k1), float(k2), 0.0, 0.0], dtype=np.float64)
+
+
+def undistort_pixel_to_ray(u: float, v: float, K: np.ndarray, dist_coeffs: Optional[np.ndarray]) -> Tuple[float, float]:
+    """Convert a (possibly distorted) OpenCV image pixel (u, v) to normalized undistorted ray (x, y)."""
+    if dist_coeffs is None:
+        return (u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1]
+    pt = np.array([[[float(u), float(v)]]], dtype=np.float64)
+    undist = cv2.undistortPoints(pt, K, dist_coeffs)
+    return float(undist[0, 0, 0]), float(undist[0, 0, 1])
+
+
 def mmatrix_to_col_np(m: om2.MMatrix) -> np.ndarray:
     """Convert Maya row-major MMatrix (row-vector convention) to 4x4 column-vector NumPy matrix."""
     return np.array(m, dtype=np.float64).reshape((4, 4)).T

@@ -1,4 +1,4 @@
-"""PySide6 / PySide2 UI Window for Maya GeoTracker (Maya 2022 - 2026)."""
+"""PySide6 / PySide2 Tabbed UI Window for Maya GeoTracker v0.6 (Maya 2022 - 2026)."""
 
 import os
 from typing import Optional
@@ -21,6 +21,14 @@ from maya_geotracker import camera_utils, pnp_solver, display_utils, tracker, me
 _WINDOW_INSTANCE: Optional["GeoTrackerWindow"] = None
 _CTX_INSTANCE_NAME = "geoTrackerPinContext1"
 
+LENS_PRESETS = [
+    ("No Distortion (Standard 35-85mm)", 0.0, 0.0),
+    ("Slight Wide (24-28mm)", -0.04, 0.0),
+    ("Wide-Angle (16-20mm)", -0.12, 0.02),
+    ("Action Cam / GoPro", -0.25, 0.06),
+    ("Custom", None, None),
+]
+
 
 def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
     ptr = omui.MQtUtil.mainWindow()
@@ -30,12 +38,12 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.5"
+    WINDOW_TITLE = "Maya GeoTracker v0.6"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
         self.state = GeoTrackerState.instance()
@@ -54,54 +62,96 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._install_script_jobs()
         self._refresh_ui()
 
+    # ------------------------------------------------------------------
+    # UI Construction (Compact Top Bar + 4 Clean Tabs + Status Bar)
+    # ------------------------------------------------------------------
+
     def _build_ui(self):
         root = QtWidgets.QVBoxLayout(self)
-        root.setSpacing(8)
-        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
+        root.setContentsMargins(8, 8, 8, 8)
 
-        # --- 1. Scene Setup ---
-        setup_grp = QtWidgets.QGroupBox("1. Scene FPS, Footage, Camera & Target Mesh")
-        setup_layout = QtWidgets.QGridLayout(setup_grp)
-        setup_layout.setSpacing(6)
+        # === Persistent Top Header ===
+        header_grp = QtWidgets.QGroupBox("Scene & Footage")
+        header_layout = QtWidgets.QGridLayout(header_grp)
+        header_layout.setSpacing(5)
+        header_layout.setContentsMargins(8, 8, 8, 8)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Scene FPS:"), 0, 0)
+        header_layout.addWidget(QtWidgets.QLabel("FPS:"), 0, 0)
         self.fps_combo = QtWidgets.QComboBox()
         for label, unit in camera_utils.FPS_OPTIONS:
             self.fps_combo.addItem(label, unit)
         self.sync_gate_btn = QtWidgets.QPushButton("Gate OK")
-        setup_layout.addWidget(self.fps_combo, 0, 1)
-        setup_layout.addWidget(self.sync_gate_btn, 0, 2)
+        self.sync_gate_btn.setFixedWidth(92)
+        header_layout.addWidget(self.fps_combo, 0, 1)
+        header_layout.addWidget(self.sync_gate_btn, 0, 2)
 
-        self.load_plate_btn = QtWidgets.QPushButton("Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...")
-        self.load_plate_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
-        self.load_plate_btn.setMinimumHeight(28)
-        setup_layout.addWidget(self.load_plate_btn, 1, 0, 1, 3)
-
-        setup_layout.addWidget(QtWidgets.QLabel("Track Mode:"), 2, 0)
         mode_row = QtWidgets.QHBoxLayout()
-        self.mode_obj_rb = QtWidgets.QRadioButton("Track Object (Move Mesh)")
-        self.mode_cam_rb = QtWidgets.QRadioButton("Track Camera (Move Cam)")
+        mode_row.setSpacing(8)
+        self.mode_obj_rb = QtWidgets.QRadioButton("Track Object")
+        self.mode_cam_rb = QtWidgets.QRadioButton("Track Camera")
         self.mode_obj_rb.setChecked(self.state.track_mode != "camera")
         self.mode_cam_rb.setChecked(self.state.track_mode == "camera")
         mode_row.addWidget(self.mode_obj_rb)
         mode_row.addWidget(self.mode_cam_rb)
-        setup_layout.addLayout(mode_row, 2, 1, 1, 2)
+        header_layout.addWidget(QtWidgets.QLabel("Mode:"), 1, 0)
+        header_layout.addLayout(mode_row, 1, 1, 1, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Camera:"), 3, 0)
+        self.load_plate_btn = QtWidgets.QPushButton("Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...")
+        self.load_plate_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
+        self.load_plate_btn.setMinimumHeight(28)
+        header_layout.addWidget(self.load_plate_btn, 2, 0, 1, 3)
+
+        root.addWidget(header_grp)
+
+        # === Main Tab Widget ===
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._build_track_tab(), "1. Pin & Track")
+        self.tabs.addTab(self._build_masks_tab(), "2. Masks")
+        self.tabs.addTab(self._build_optics_tab(), "3. Optics & Locks")
+        self.tabs.addTab(self._build_display_tab(), "4. Display")
+        root.addWidget(self.tabs, 1)
+
+        # === Persistent Progress & Status Bar ===
+        self.track_progress = QtWidgets.QProgressBar()
+        self.track_progress.setValue(0)
+        self.track_progress.setVisible(False)
+        self.track_progress.setFixedHeight(16)
+        root.addWidget(self.track_progress)
+
+        self.status_label = QtWidgets.QLabel(self.state.last_status)
+        self.status_label.setStyleSheet(
+            "color: #cccccc; padding: 5px 7px; background: #2b2b2b; border-radius: 3px;"
+        )
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
+
+    def _build_track_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(6)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        # --- Camera & Target Mesh ---
+        scene_grp = QtWidgets.QGroupBox("Camera & Target Mesh")
+        sg = QtWidgets.QGridLayout(scene_grp)
+        sg.setSpacing(5)
+
+        sg.addWidget(QtWidgets.QLabel("Camera:"), 0, 0)
         self.cam_combo = QtWidgets.QComboBox()
         self.active_cam_btn = QtWidgets.QPushButton("Active View")
-        setup_layout.addWidget(self.cam_combo, 3, 1)
-        setup_layout.addWidget(self.active_cam_btn, 3, 2)
+        sg.addWidget(self.cam_combo, 0, 1)
+        sg.addWidget(self.active_cam_btn, 0, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Target Mesh:"), 4, 0)
+        sg.addWidget(QtWidgets.QLabel("Target Mesh:"), 1, 0)
         self.mesh_edit = QtWidgets.QLineEdit()
         self.mesh_edit.setReadOnly(True)
         self.mesh_edit.setPlaceholderText("Pick mesh or create a preset below...")
         self.pick_mesh_btn = QtWidgets.QPushButton("From Selection")
-        setup_layout.addWidget(self.mesh_edit, 4, 1)
-        setup_layout.addWidget(self.pick_mesh_btn, 4, 2)
+        sg.addWidget(self.mesh_edit, 1, 1)
+        sg.addWidget(self.pick_mesh_btn, 1, 2)
 
-        setup_layout.addWidget(QtWidgets.QLabel("Quick Preset:"), 5, 0)
+        sg.addWidget(QtWidgets.QLabel("Quick Preset:"), 2, 0)
         self.preset_combo = QtWidgets.QComboBox()
         self.preset_combo.addItems(mesh_presets.PRESET_NAMES)
         preset_btns = QtWidgets.QHBoxLayout()
@@ -111,55 +161,24 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.center_geo_btn.setToolTip("Move target mesh to center of camera view (KeenTools Center Geo)")
         preset_btns.addWidget(self.create_preset_btn)
         preset_btns.addWidget(self.center_geo_btn)
-        setup_layout.addWidget(self.preset_combo, 5, 1)
-        setup_layout.addLayout(preset_btns, 5, 2)
+        sg.addWidget(self.preset_combo, 2, 1)
+        sg.addLayout(preset_btns, 2, 2)
+        layout.addWidget(scene_grp)
 
-        root.addWidget(setup_grp)
-
-        # --- 2. Viewport Wireframe Display (Front-Only & Dimming) ---
-        disp_grp = QtWidgets.QGroupBox("2. Mesh Wireframe Display (Mode 4 / Tracking View)")
-        disp_layout = QtWidgets.QGridLayout(disp_grp)
-        disp_layout.setSpacing(6)
-
-        self.cull_backface_cb = QtWidgets.QCheckBox("Hide Backface Wireframe")
-        self.cull_backface_cb.setChecked(True)
-        self.wire_color_combo = QtWidgets.QComboBox()
-        self.wire_color_combo.addItems(list(display_utils.WIRE_COLOR_PRESETS.keys()))
-        disp_layout.addWidget(self.cull_backface_cb, 0, 0, 1, 2)
-        disp_layout.addWidget(self.wire_color_combo, 0, 2)
-
-        disp_layout.addWidget(QtWidgets.QLabel("Wire Dim / Opacity:"), 1, 0)
-        self.wire_bright_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.wire_bright_slider.setRange(10, 100)
-        self.wire_bright_slider.setValue(40)
-        self.wire_bright_val = QtWidgets.QLabel("40%")
-        self.wire_bright_val.setFixedWidth(36)
-        disp_layout.addWidget(self.wire_bright_slider, 1, 1)
-        disp_layout.addWidget(self.wire_bright_val, 1, 2)
-
-        disp_btn_row = QtWidgets.QHBoxLayout()
-        self.apply_disp_btn = QtWidgets.QPushButton("Apply Clean Wire")
-        self.restore_disp_btn = QtWidgets.QPushButton("Restore Original")
-        disp_btn_row.addWidget(self.apply_disp_btn)
-        disp_btn_row.addWidget(self.restore_disp_btn)
-        disp_layout.addLayout(disp_btn_row, 2, 0, 1, 3)
-
-        root.addWidget(disp_grp)
-
-        # --- 3. Interactive Pinning & Pose Solver ---
-        pin_grp = QtWidgets.QGroupBox("3. Pinning & Pose Solver (Per-Frame)")
-        pin_layout = QtWidgets.QVBoxLayout(pin_grp)
-        pin_layout.setSpacing(6)
+        # --- Pinning & Pose Solver ---
+        pin_grp = QtWidgets.QGroupBox("Interactive Pinning & Pose Solver")
+        pl = QtWidgets.QVBoxLayout(pin_grp)
+        pl.setSpacing(5)
 
         self.toggle_tool_btn = QtWidgets.QPushButton("Activate Pin Tool")
         self.toggle_tool_btn.setCheckable(True)
-        self.toggle_tool_btn.setMinimumHeight(32)
-        pin_layout.addWidget(self.toggle_tool_btn)
+        self.toggle_tool_btn.setMinimumHeight(30)
+        pl.addWidget(self.toggle_tool_btn)
 
         hint = QtWidgets.QLabel("LMB on Mesh: Place & Drag Pin  |  Shift+LMB: Delete  |  Alt+Drag: Camera")
         hint.setStyleSheet("color: #aaaaaa; font-size: 11px;")
         hint.setAlignment(QtCore.Qt.AlignCenter)
-        pin_layout.addWidget(hint)
+        pl.addWidget(hint)
 
         cb_row = QtWidgets.QHBoxLayout()
         self.auto_solve_cb = QtWidgets.QCheckBox("Auto-Solve")
@@ -171,13 +190,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         cb_row.addWidget(self.auto_solve_cb)
         cb_row.addWidget(self.auto_key_cb)
         cb_row.addWidget(self.est_focal_cb)
-        pin_layout.addLayout(cb_row)
+        pl.addLayout(cb_row)
 
         solve_row = QtWidgets.QHBoxLayout()
+        solve_row.setSpacing(4)
         self.undo_btn = QtWidgets.QPushButton("Undo")
-        self.undo_btn.setFixedWidth(48)
+        self.undo_btn.setFixedWidth(46)
         self.redo_btn = QtWidgets.QPushButton("Redo")
-        self.redo_btn.setFixedWidth(48)
+        self.redo_btn.setFixedWidth(46)
         self.prev_pin_frame_btn = QtWidgets.QPushButton("< Pin")
         self.next_pin_frame_btn = QtWidgets.QPushButton("Pin >")
         self.del_pin_key_btn = QtWidgets.QPushButton("Del Key")
@@ -192,29 +212,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         solve_row.addStretch()
         solve_row.addWidget(self.solve_btn)
         solve_row.addWidget(self.keyframe_btn)
-        pin_layout.addLayout(solve_row)
+        pl.addLayout(solve_row)
 
-        # Lock Axis row (Tx/Ty/Tz, Rx/Ry/Rz)
-        lock_row = QtWidgets.QHBoxLayout()
-        lock_row.setSpacing(6)
-        lock_lbl = QtWidgets.QLabel("Lock Axis:")
-        lock_lbl.setStyleSheet("color: #bbbbbb; font-size: 11px;")
-        lock_row.addWidget(lock_lbl)
-        self.lock_cbs = {}
-        for axis in AXIS_NAMES:
-            cb = QtWidgets.QCheckBox(axis.upper())
-            cb.setChecked(self.state.locked_axes.get(axis, False))
-            self.lock_cbs[axis] = cb
-            lock_row.addWidget(cb)
-        lock_row.addStretch()
-        pin_layout.addLayout(lock_row)
-
-        # Visual Pin Keyframes bar (clickable frame pills so you always see which frames are pinned!)
+        # Clickable Pinned Frames bar
         keys_bar_row = QtWidgets.QHBoxLayout()
         keys_bar_row.addWidget(QtWidgets.QLabel("Pinned Frames:"))
         self.pin_keys_scroll = QtWidgets.QScrollArea()
         self.pin_keys_scroll.setWidgetResizable(True)
-        self.pin_keys_scroll.setFixedHeight(32)
+        self.pin_keys_scroll.setFixedHeight(30)
         self.pin_keys_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         self.pin_keys_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.pin_keys_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
@@ -224,7 +229,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.pin_keys_layout.setSpacing(4)
         self.pin_keys_scroll.setWidget(self.pin_keys_container)
         keys_bar_row.addWidget(self.pin_keys_scroll, 1)
-        pin_layout.addLayout(keys_bar_row)
+        pl.addLayout(keys_bar_row)
 
         self.pins_table = QtWidgets.QTableWidget(0, 4)
         self.pins_table.setHorizontalHeaderLabels(["Pin", "Local 3D", "Err (px)", ""])
@@ -236,13 +241,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.pins_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.pins_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
         self.pins_table.horizontalHeader().setSectionResizeMode(3, QtWidgets.QHeaderView.Fixed)
-        self.pins_table.setColumnWidth(3, 32)
-        self.pins_table.setMinimumHeight(110)
-        self.pins_table.setMaximumHeight(160)
-        pin_layout.addWidget(self.pins_table)
+        self.pins_table.setColumnWidth(3, 30)
+        self.pins_table.setMinimumHeight(95)
+        self.pins_table.setMaximumHeight(135)
+        pl.addWidget(self.pins_table)
 
         table_btns = QtWidgets.QHBoxLayout()
-        self.error_label = QtWidgets.QLabel("Frame 1 | 0 pins")
+        self.error_label = QtWidgets.QLabel("F1 | 0 pins")
         self.error_label.setStyleSheet("font-weight: bold;")
         self.clear_frame_pins_btn = QtWidgets.QPushButton("Clear Frame")
         self.clear_all_pins_btn = QtWidgets.QPushButton("Clear All")
@@ -250,70 +255,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         table_btns.addStretch()
         table_btns.addWidget(self.clear_frame_pins_btn)
         table_btns.addWidget(self.clear_all_pins_btn)
-        pin_layout.addLayout(table_btns)
+        pl.addLayout(table_btns)
+        layout.addWidget(pin_grp)
 
-        root.addWidget(pin_grp)
-
-        # --- 4. Masks & Occlusion (v0.5) ---
-        mask_grp = QtWidgets.QGroupBox("4. Masks & Occlusion (Exclude Eyes / Mouth / Obstacles)")
-        mask_layout = QtWidgets.QGridLayout(mask_grp)
-        mask_layout.setSpacing(5)
-
-        mask_layout.addWidget(QtWidgets.QLabel("Surface Mask:"), 0, 0)
-        surf_row = QtWidgets.QHBoxLayout()
-        surf_row.setSpacing(4)
-        self.excl_faces_btn = QtWidgets.QPushButton("Exclude Selected Faces")
-        self.sel_excl_btn = QtWidgets.QPushButton("Select")
-        self.sel_excl_btn.setFixedWidth(48)
-        self.clear_excl_btn = QtWidgets.QPushButton("Clear")
-        self.clear_excl_btn.setFixedWidth(44)
-        self.excl_count_lbl = QtWidgets.QLabel("0 faces")
-        self.excl_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 11px;")
-        surf_row.addWidget(self.excl_faces_btn)
-        surf_row.addWidget(self.sel_excl_btn)
-        surf_row.addWidget(self.clear_excl_btn)
-        surf_row.addWidget(self.excl_count_lbl)
-        mask_layout.addLayout(surf_row, 0, 1, 1, 2)
-
-        mask_layout.addWidget(QtWidgets.QLabel("2D Mask:"), 1, 0)
-        mask2d_row = QtWidgets.QHBoxLayout()
-        mask2d_row.setSpacing(4)
-        self.mask2d_edit = QtWidgets.QLineEdit()
-        self.mask2d_edit.setReadOnly(True)
-        self.mask2d_edit.setPlaceholderText("None (white = occluded)")
-        self.load_mask2d_btn = QtWidgets.QPushButton("Load...")
-        self.load_mask2d_btn.setFixedWidth(52)
-        self.inv_mask2d_cb = QtWidgets.QCheckBox("Inv")
-        self.inv_mask2d_cb.setToolTip("Invert 2D mask (black = occluded)")
-        self.clear_mask2d_btn = QtWidgets.QPushButton("X")
-        self.clear_mask2d_btn.setFixedWidth(24)
-        mask2d_row.addWidget(self.mask2d_edit, 1)
-        mask2d_row.addWidget(self.load_mask2d_btn)
-        mask2d_row.addWidget(self.inv_mask2d_cb)
-        mask2d_row.addWidget(self.clear_mask2d_btn)
-        mask_layout.addLayout(mask2d_row, 1, 1, 1, 2)
-
-        mask_layout.addWidget(QtWidgets.QLabel("3D Blockers:"), 2, 0)
-        occ3d_row = QtWidgets.QHBoxLayout()
-        occ3d_row.setSpacing(4)
-        self.occ3d_edit = QtWidgets.QLineEdit()
-        self.occ3d_edit.setReadOnly(True)
-        self.occ3d_edit.setPlaceholderText("None (add 3D hand / mic / glasses meshes)")
-        self.add_occ3d_btn = QtWidgets.QPushButton("Add Sel")
-        self.add_occ3d_btn.setFixedWidth(56)
-        self.clear_occ3d_btn = QtWidgets.QPushButton("Clear")
-        self.clear_occ3d_btn.setFixedWidth(44)
-        occ3d_row.addWidget(self.occ3d_edit, 1)
-        occ3d_row.addWidget(self.add_occ3d_btn)
-        occ3d_row.addWidget(self.clear_occ3d_btn)
-        mask_layout.addLayout(occ3d_row, 2, 1, 1, 2)
-
-        root.addWidget(mask_grp)
-
-        # --- 5. Auto-Tracking & Refinement ---
-        track_grp = QtWidgets.QGroupBox("5. Auto-Track (Optical Flow) & Smooth")
-        track_layout = QtWidgets.QVBoxLayout(track_grp)
-        track_layout.setSpacing(6)
+        # --- Auto-Track, Analyze & Refine ---
+        track_grp = QtWidgets.QGroupBox("Auto-Track & Refine")
+        tl = QtWidgets.QVBoxLayout(track_grp)
+        tl.setSpacing(5)
 
         range_row = QtWidgets.QHBoxLayout()
         range_row.addWidget(QtWidgets.QLabel("Start:"))
@@ -326,7 +274,30 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         range_row.addWidget(self.end_frame_spin)
         self.sync_range_btn = QtWidgets.QPushButton("From Timeline")
         range_row.addWidget(self.sync_range_btn)
-        track_layout.addLayout(range_row)
+        tl.addLayout(range_row)
+
+        analyze_row = QtWidgets.QHBoxLayout()
+        analyze_row.setSpacing(5)
+        self.analyze_btn = QtWidgets.QPushButton("Pre-Cache Shot to RAM (Faster Track / Refine)")
+        self.analyze_btn.setToolTip(
+            "Optional: Pre-loads frames into RAM once (zero disk I/O).\n"
+            "Recommended for 2K/4K or long PNG sequences before Track / Refine.\n"
+            "Click 'Clear' when finished to free RAM."
+        )
+        self.analyze_btn.setStyleSheet("background-color: #4b3f72; color: white; font-weight: bold;")
+        self.clear_cache_btn = QtWidgets.QPushButton("Clear")
+        self.clear_cache_btn.setToolTip("Free pre-cached frames from RAM")
+        self.clear_cache_btn.setFixedWidth(52)
+        self.cache_lbl = QtWidgets.QLabel("0f cached")
+        self.cache_lbl.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        analyze_row.addWidget(self.analyze_btn, 1)
+        analyze_row.addWidget(self.clear_cache_btn)
+        analyze_row.addWidget(self.cache_lbl)
+        tl.addLayout(analyze_row)
+
+        cache_hint = QtWidgets.QLabel("Optional: Pre-cache once for faster Track/Refine on 2K/4K shots (click Clear to free RAM).")
+        cache_hint.setStyleSheet("color: #999999; font-size: 10px;")
+        tl.addWidget(cache_hint)
 
         transport_row = QtWidgets.QHBoxLayout()
         track_btn_style = (
@@ -353,16 +324,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         transport_row.addWidget(self.step_fwd_btn)
         transport_row.addWidget(self.track_fwd_btn)
         transport_row.addWidget(self.stop_track_btn)
-        track_layout.addLayout(transport_row)
-
-        self.track_progress = QtWidgets.QProgressBar()
-        self.track_progress.setValue(0)
-        self.track_progress.setVisible(False)
-        track_layout.addWidget(self.track_progress)
+        tl.addLayout(transport_row)
 
         self.refine_btn = QtWidgets.QPushButton("Refine Between Pin Keys (Bidirectional Zero-Drift)")
         self.refine_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
-        track_layout.addWidget(self.refine_btn)
+        self.refine_btn.setMinimumHeight(26)
+        tl.addWidget(self.refine_btn)
 
         smooth_row = QtWidgets.QHBoxLayout()
         smooth_row.addWidget(QtWidgets.QLabel("Smooth Window:"))
@@ -372,29 +339,259 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.smooth_win_spin.setValue(5)
         smooth_row.addWidget(self.smooth_win_spin)
         self.smooth_btn = QtWidgets.QPushButton("Smooth Track (Keep Pin Keys)")
-        smooth_row.addWidget(self.smooth_btn)
-        track_layout.addLayout(smooth_row)
+        smooth_row.addWidget(self.smooth_btn, 1)
+        tl.addLayout(smooth_row)
 
-        root.addWidget(track_grp)
+        layout.addWidget(track_grp)
+        return tab
 
-        # --- Status Bar ---
-        self.status_label = QtWidgets.QLabel(self.state.last_status)
-        self.status_label.setStyleSheet(
-            "color: #cccccc; padding: 4px 6px; background: #2b2b2b; border-radius: 3px;"
+    def _build_masks_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(10)
+        layout.setContentsMargins(8, 10, 8, 10)
+
+        # --- 1. Surface Mask ---
+        surf_grp = QtWidgets.QGroupBox("1. Surface Mask (Exclude Faces on Target Mesh)")
+        sl = QtWidgets.QVBoxLayout(surf_grp)
+        surf_desc = QtWidgets.QLabel(
+            "Select moving faces (F11) directly on your mesh (e.g. blinking eyes, talking mouth) "
+            "so the tracker only locks onto rigid regions (nose, forehead, cheeks)."
         )
-        self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
+        surf_desc.setWordWrap(True)
+        surf_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        sl.addWidget(surf_desc)
+
+        surf_row = QtWidgets.QHBoxLayout()
+        self.excl_faces_btn = QtWidgets.QPushButton("Exclude Selected Faces")
+        self.sel_excl_btn = QtWidgets.QPushButton("Select Excluded")
+        self.clear_excl_btn = QtWidgets.QPushButton("Clear")
+        self.excl_count_lbl = QtWidgets.QLabel("0 faces")
+        self.excl_count_lbl.setStyleSheet("font-weight: bold; color: #7fd4ff;")
+        surf_row.addWidget(self.excl_faces_btn)
+        surf_row.addWidget(self.sel_excl_btn)
+        surf_row.addWidget(self.clear_excl_btn)
+        surf_row.addWidget(self.excl_count_lbl)
+        sl.addLayout(surf_row)
+        layout.addWidget(surf_grp)
+
+        # --- 2. 2D Occlusion Mask ---
+        m2d_grp = QtWidgets.QGroupBox("2. 2D Occlusion Mask (Roto Matte / Alpha Sequence)")
+        m2l = QtWidgets.QVBoxLayout(m2d_grp)
+        m2d_desc = QtWidgets.QLabel(
+            "Load a B&W image/sequence (White = ignored) OR a transparent PNG/TGA with Alpha channel "
+            "(Opaque = ignored). Check 'Invert' if your mask is white on the tracked subject."
+        )
+        m2d_desc.setWordWrap(True)
+        m2d_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        m2l.addWidget(m2d_desc)
+
+        m2d_row = QtWidgets.QHBoxLayout()
+        self.mask2d_edit = QtWidgets.QLineEdit()
+        self.mask2d_edit.setReadOnly(True)
+        self.mask2d_edit.setPlaceholderText("No 2D mask loaded...")
+        self.load_mask2d_btn = QtWidgets.QPushButton("Load 2D Mask...")
+        self.inv_mask2d_cb = QtWidgets.QCheckBox("Invert")
+        self.clear_mask2d_btn = QtWidgets.QPushButton("Clear")
+        m2d_row.addWidget(self.mask2d_edit, 1)
+        m2d_row.addWidget(self.load_mask2d_btn)
+        m2d_row.addWidget(self.inv_mask2d_cb)
+        m2d_row.addWidget(self.clear_mask2d_btn)
+        m2l.addLayout(m2d_row)
+        layout.addWidget(m2d_grp)
+
+        # --- 3. 3D Occlusion Blockers ---
+        m3d_grp = QtWidgets.QGroupBox("3. 3D Occlusion Blockers (Hands / Mics / Props)")
+        m3l = QtWidgets.QVBoxLayout(m3d_grp)
+        m3d_desc = QtWidgets.QLabel(
+            "Place rough 3D meshes in front of your Target Mesh (between Camera and subject) "
+            "to block foreground obstacles. No 3D mesh collision needed — works by camera line-of-sight."
+        )
+        m3d_desc.setWordWrap(True)
+        m3d_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        m3l.addWidget(m3d_desc)
+
+        m3d_row = QtWidgets.QHBoxLayout()
+        self.occ3d_edit = QtWidgets.QLineEdit()
+        self.occ3d_edit.setReadOnly(True)
+        self.occ3d_edit.setPlaceholderText("No 3D blocker meshes added...")
+        self.add_occ3d_btn = QtWidgets.QPushButton("Add Selected Mesh")
+        self.clear_occ3d_btn = QtWidgets.QPushButton("Clear")
+        m3d_row.addWidget(self.occ3d_edit, 1)
+        m3d_row.addWidget(self.add_occ3d_btn)
+        m3d_row.addWidget(self.clear_occ3d_btn)
+        m3l.addLayout(m3d_row)
+        layout.addWidget(m3d_grp)
+
+        layout.addStretch()
+        return tab
+
+    def _build_optics_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(10)
+        layout.setContentsMargins(8, 10, 8, 10)
+
+        # --- 1. Zoom Shot Tracking ---
+        zoom_grp = QtWidgets.QGroupBox("1. Zoom Shot Tracking (Variable Focal Length)")
+        zl = QtWidgets.QVBoxLayout(zoom_grp)
+        self.track_zoom_cb = QtWidgets.QCheckBox("Track Variable Focal Length per Frame (Zoom Shots)")
+        self.track_zoom_cb.setChecked(self.state.track_focal_length)
+        zl.addWidget(self.track_zoom_cb)
+        zoom_desc = QtWidgets.QLabel(
+            "Leave unchecked for prime/fixed lenses. Enable only when the lens actively zooms in or out "
+            "during the shot — automatically keyframes cameraShape.focalLength."
+        )
+        zoom_desc.setWordWrap(True)
+        zoom_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        zl.addWidget(zoom_desc)
+        layout.addWidget(zoom_grp)
+
+        # --- 2. Lens Distortion (Human-Friendly!) ---
+        lens_grp = QtWidgets.QGroupBox("2. Lens Distortion (Wide-Angle / GoPro Calibration)")
+        ll = QtWidgets.QGridLayout(lens_grp)
+        ll.setSpacing(6)
+
+        lens_desc = QtWidgets.QLabel(
+            "Standard 35–85mm lenses need 0.00 (No Distortion). For wide-angle lenses (16–24mm) or GoPro "
+            "where straight lines bow outward, pick a preset or auto-estimate from 6+ Pins."
+        )
+        lens_desc.setWordWrap(True)
+        lens_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        ll.addWidget(lens_desc, 0, 0, 1, 3)
+
+        ll.addWidget(QtWidgets.QLabel("Lens Preset:"), 1, 0)
+        self.lens_preset_combo = QtWidgets.QComboBox()
+        for name, _k1, _k2 in LENS_PRESETS:
+            self.lens_preset_combo.addItem(name)
+        ll.addWidget(self.lens_preset_combo, 1, 1, 1, 2)
+
+        ll.addWidget(QtWidgets.QLabel("Barrel / Pincushion (k1):"), 2, 0)
+        self.k1_spin = QtWidgets.QDoubleSpinBox()
+        self.k1_spin.setRange(-0.6, 0.6)
+        self.k1_spin.setSingleStep(0.01)
+        self.k1_spin.setDecimals(4)
+        ll.addWidget(self.k1_spin, 2, 1)
+        k1_hint = QtWidgets.QLabel("(-) Barrel / Fisheye,  (+) Pincushion")
+        k1_hint.setStyleSheet("color: #999999; font-size: 11px;")
+        ll.addWidget(k1_hint, 2, 2)
+
+        ll.addWidget(QtWidgets.QLabel("Edge Curve (k2):"), 3, 0)
+        self.k2_spin = QtWidgets.QDoubleSpinBox()
+        self.k2_spin.setRange(-0.4, 0.4)
+        self.k2_spin.setSingleStep(0.01)
+        self.k2_spin.setDecimals(4)
+        ll.addWidget(self.k2_spin, 3, 1)
+        k2_hint = QtWidgets.QLabel("Fine corner bend (usually 0.00)")
+        k2_hint.setStyleSheet("color: #999999; font-size: 11px;")
+        ll.addWidget(k2_hint, 3, 2)
+
+        lens_btns = QtWidgets.QHBoxLayout()
+        self.est_lens_btn = QtWidgets.QPushButton("Auto-Estimate from 6+ Pins")
+        self.reset_lens_btn = QtWidgets.QPushButton("Reset to 0 (No Distortion)")
+        lens_btns.addWidget(self.est_lens_btn)
+        lens_btns.addWidget(self.reset_lens_btn)
+        ll.addLayout(lens_btns, 4, 0, 1, 3)
+        layout.addWidget(lens_grp)
+
+        # --- 3. Axis Locks ---
+        lock_grp = QtWidgets.QGroupBox("3. Lock Transform Axes (Constrain Motion)")
+        lkl = QtWidgets.QVBoxLayout(lock_grp)
+        lock_desc = QtWidgets.QLabel(
+            "Lock any axis you want to keep fixed during Pinning & Tracking. "
+            "(Leave all unchecked for normal 3D head/object tracking. Locking TZ auto-compensates X/Y.)"
+        )
+        lock_desc.setWordWrap(True)
+        lock_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        lkl.addWidget(lock_desc)
+
+        self.lock_cbs = {}
+        t_row = QtWidgets.QHBoxLayout()
+        t_row.addWidget(QtWidgets.QLabel("Translate:"))
+        for axis in ("tx", "ty", "tz"):
+            cb = QtWidgets.QCheckBox(axis.upper())
+            cb.setChecked(self.state.locked_axes.get(axis, False))
+            self.lock_cbs[axis] = cb
+            t_row.addWidget(cb)
+        t_row.addStretch()
+        lkl.addLayout(t_row)
+
+        r_row = QtWidgets.QHBoxLayout()
+        r_row.addWidget(QtWidgets.QLabel("Rotate:   "))
+        for axis in ("rx", "ry", "rz"):
+            cb = QtWidgets.QCheckBox(axis.upper())
+            cb.setChecked(self.state.locked_axes.get(axis, False))
+            self.lock_cbs[axis] = cb
+            r_row.addWidget(cb)
+        r_row.addStretch()
+        self.unlock_all_btn = QtWidgets.QPushButton("Unlock All")
+        r_row.addWidget(self.unlock_all_btn)
+        lkl.addLayout(r_row)
+
+        layout.addWidget(lock_grp)
+        layout.addStretch()
+        return tab
+
+    def _build_display_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(10)
+        layout.setContentsMargins(8, 10, 8, 10)
+
+        disp_grp = QtWidgets.QGroupBox("Viewport Wireframe Display (Mode 4 / Tracking View)")
+        dl = QtWidgets.QGridLayout(disp_grp)
+        dl.setSpacing(8)
+
+        disp_desc = QtWidgets.QLabel(
+            "Press '4' (Wireframe) in Maya Viewport, then use these controls to hide back-facing "
+            "edges and dim the front wireframe so your footage stays easy to read."
+        )
+        disp_desc.setWordWrap(True)
+        disp_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        dl.addWidget(disp_desc, 0, 0, 1, 3)
+
+        self.cull_backface_cb = QtWidgets.QCheckBox("Hide Backface Wireframe (Front-Only)")
+        self.cull_backface_cb.setChecked(True)
+        self.wire_color_combo = QtWidgets.QComboBox()
+        self.wire_color_combo.addItems(list(display_utils.WIRE_COLOR_PRESETS.keys()))
+        dl.addWidget(self.cull_backface_cb, 1, 0, 1, 2)
+        dl.addWidget(self.wire_color_combo, 1, 2)
+
+        dl.addWidget(QtWidgets.QLabel("Wire Dim / Brightness:"), 2, 0)
+        self.wire_bright_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.wire_bright_slider.setRange(10, 100)
+        self.wire_bright_slider.setValue(40)
+        self.wire_bright_val = QtWidgets.QLabel("40%")
+        self.wire_bright_val.setFixedWidth(36)
+        dl.addWidget(self.wire_bright_slider, 2, 1)
+        dl.addWidget(self.wire_bright_val, 2, 2)
+
+        disp_btn_row = QtWidgets.QHBoxLayout()
+        self.apply_disp_btn = QtWidgets.QPushButton("Apply Clean Wire")
+        self.restore_disp_btn = QtWidgets.QPushButton("Restore Original Display")
+        disp_btn_row.addWidget(self.apply_disp_btn)
+        disp_btn_row.addWidget(self.restore_disp_btn)
+        dl.addLayout(disp_btn_row, 3, 0, 1, 3)
+
+        layout.addWidget(disp_grp)
+        layout.addStretch()
+        return tab
+
+    # ------------------------------------------------------------------
+    # Signals & Event Wiring
+    # ------------------------------------------------------------------
 
     def _connect_signals(self):
         self.fps_combo.currentIndexChanged.connect(self._on_fps_changed)
         self.sync_gate_btn.clicked.connect(self._on_sync_gate)
+        self.mode_obj_rb.toggled.connect(self._on_track_mode_changed)
+        self.load_plate_btn.clicked.connect(self._on_load_image_plane)
+
         self.pick_mesh_btn.clicked.connect(self._on_pick_mesh)
         self.create_preset_btn.clicked.connect(self._on_create_preset)
         self.center_geo_btn.clicked.connect(self._on_center_geo)
-        self.mode_obj_rb.toggled.connect(self._on_track_mode_changed)
         self.active_cam_btn.clicked.connect(self._on_pick_active_cam)
         self.cam_combo.currentTextChanged.connect(self._on_camera_changed)
-        self.load_plate_btn.clicked.connect(self._on_load_image_plane)
 
         self.cull_backface_cb.toggled.connect(self._on_display_changed)
         self.wire_color_combo.currentTextChanged.connect(self._on_display_changed)
@@ -418,6 +615,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         for axis, cb in self.lock_cbs.items():
             cb.toggled.connect(lambda checked, a=axis: self._on_lock_axis_toggled(a, checked))
+        self.unlock_all_btn.clicked.connect(self._on_unlock_all_axes)
 
         self.excl_faces_btn.clicked.connect(self._on_exclude_selected_faces)
         self.sel_excl_btn.clicked.connect(self._on_select_excluded_faces)
@@ -429,6 +627,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.clear_occ3d_btn.clicked.connect(self._on_clear_occ_3d)
 
         self.sync_range_btn.clicked.connect(self._sync_timeline_range)
+        self.track_zoom_cb.toggled.connect(self._on_track_zoom_toggled)
+        self.lens_preset_combo.currentIndexChanged.connect(self._on_lens_preset_changed)
+        self.k1_spin.valueChanged.connect(self._on_lens_changed)
+        self.k2_spin.valueChanged.connect(self._on_lens_changed)
+        self.est_lens_btn.clicked.connect(self._on_estimate_lens)
+        self.reset_lens_btn.clicked.connect(self._on_reset_lens)
+        self.analyze_btn.clicked.connect(self._on_analyze_shot)
+        self.clear_cache_btn.clicked.connect(self._on_clear_cache)
+
         self.track_back_btn.clicked.connect(self._on_track_backward)
         self.step_back_btn.clicked.connect(lambda: self._on_track_step(-1))
         self.step_fwd_btn.clicked.connect(lambda: self._on_track_step(1))
@@ -436,6 +643,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.stop_track_btn.clicked.connect(self._on_stop_tracking)
         self.refine_btn.clicked.connect(self._on_refine_between_pins)
         self.smooth_btn.clicked.connect(self._on_smooth_track)
+
+    # ------------------------------------------------------------------
+    # Maya ScriptJobs & Scene Sync
+    # ------------------------------------------------------------------
 
     def _install_script_jobs(self):
         try:
@@ -454,11 +665,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self._scene_job_id = None
 
     def _init_scene_fps(self):
-        """Sync FPS combo with Maya; default fresh scenes to 25 fps (PAL) safely."""
         cur_unit = camera_utils.get_maya_fps_unit()
-        # If fresh scene with no pins yet and Maya is at factory default 24fps, default to 25fps (PAL)
-        has_pins = bool(self.state.pins)
-        if not has_pins and cur_unit == "film":
+        if not self.state.pins and cur_unit == "film":
             camera_utils.set_maya_fps_safe(camera_utils.DEFAULT_FPS_UNIT)
             cur_unit = camera_utils.DEFAULT_FPS_UNIT
         self._select_fps_unit_in_combo(cur_unit)
@@ -481,7 +689,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def _on_sync_gate(self):
         cam = self.state.camera_transform
-        ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=True)
+        _ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=True)
         self.state.last_status = msg
         self._update_gate_indicator()
         self.state.notify()
@@ -492,7 +700,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=False)
         if not ok:
             self.sync_gate_btn.setText("Sync Gate!")
-            self.sync_gate_btn.setToolTip(msg + " — Click to match Camera Film Gate & Resolution to footage.")
+            self.sync_gate_btn.setToolTip(msg + " — Click to match Camera Film Gate & Resolution.")
             self.sync_gate_btn.setStyleSheet("background-color: #b86b14; color: white; font-weight: bold;")
         else:
             self.sync_gate_btn.setText("Gate OK")
@@ -510,17 +718,17 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._sync_timeline_range()
         self._refresh_ui()
 
+    def _on_time_changed(self):
+        self.state.active_pin_id = None
+        self._refresh_ui()
+        self._refresh_viewport()
+
     def _on_track_mode_changed(self, is_object_mode: bool):
         self.state.track_mode = "object" if is_object_mode else "camera"
         self.state.save_to_scene()
         mode_label = "Track Object (Move Mesh)" if is_object_mode else "Track Camera (Move Camera)"
         self.state.last_status = f"Mode switched to: {mode_label}"
         self.state.notify()
-
-    def _on_time_changed(self):
-        self.state.active_pin_id = None
-        self._refresh_ui()
-        self._refresh_viewport()
 
     def _populate_cameras(self):
         self.cam_combo.blockSignals(True)
@@ -546,6 +754,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         end = int(round(cmds.playbackOptions(query=True, maxTime=True)))
         self.start_frame_spin.setValue(start)
         self.end_frame_spin.setValue(end)
+
+    # ------------------------------------------------------------------
+    # Mesh, Camera & Footage Handlers
+    # ------------------------------------------------------------------
 
     def _on_pick_mesh(self):
         sel = cmds.ls(selection=True, objectsOnly=True) or []
@@ -573,12 +785,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.cam_combo.addItem(cam_name)
         self.cam_combo.setCurrentText(cam_name)
         self.state.camera_transform = cam_name
+        self.state.save_to_scene()
         self.state.last_status = f"Camera set to active view: {cam_name}"
         self.state.notify()
 
     def _on_camera_changed(self, cam_name: str):
         if cam_name:
             self.state.camera_transform = cam_name
+            self._update_gate_indicator()
             self._refresh_viewport()
 
     def _on_create_preset(self):
@@ -612,7 +826,104 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.state.notify()
             self._refresh_viewport()
 
-    # --- Undo / Redo / Lock Axis / Mask handlers ---
+    def _on_load_image_plane(self):
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Video (.mp4/.mov) or Image Sequence Frame",
+            "",
+            "Footage (*.mp4 *.mov *.avi *.mkv *.png *.jpg *.jpeg *.tif *.tiff *.exr *.tga);;All Files (*.*)",
+        )
+        if not file_path:
+            return
+
+        is_vid = camera_utils.is_video_file(file_path)
+        if is_vid:
+            self.track_progress.setVisible(True)
+            self.track_progress.setValue(0)
+
+        def on_extract_progress(idx: int, total: int, msg: str):
+            pct = int(round(100.0 * idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        selected_fps_unit = self.fps_combo.currentData() or camera_utils.DEFAULT_FPS_UNIT
+        try:
+            cam_xform, min_f, max_f, img_w, img_h = camera_utils.create_camera_from_footage(
+                file_path,
+                progress_cb=on_extract_progress if is_vid else None,
+                sequence_fps_unit=selected_fps_unit,
+            )
+        except Exception as exc:
+            self.track_progress.setVisible(False)
+            self.state.last_status = f"Failed to load footage: {exc}"
+            self.state.notify()
+            return
+        finally:
+            if is_vid:
+                self.track_progress.setVisible(False)
+
+        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
+        self.state.camera_transform = cam_xform
+        self.state.save_to_scene()
+        self._populate_cameras()
+        self.cam_combo.setCurrentText(cam_xform)
+        self.start_frame_spin.setValue(min_f)
+        self.end_frame_spin.setValue(max_f)
+        self._update_gate_indicator()
+        self.state.last_status = (
+            f"Created camera '{cam_xform}' ({img_w}x{img_h}, {self.fps_combo.currentText()}, frames {min_f}..{max_f})."
+        )
+        self.state.notify()
+        self._refresh_viewport()
+
+    # ------------------------------------------------------------------
+    # Display Handlers
+    # ------------------------------------------------------------------
+
+    def _on_wire_bright_changed(self, val: int):
+        self.wire_bright_val.setText(f"{val}%")
+        self._on_display_changed()
+
+    def _on_display_changed(self, *_args):
+        mesh = self.state.mesh_transform
+        if not mesh or not cmds.objExists(mesh):
+            return
+        preset_name = self.wire_color_combo.currentText()
+        rgb = display_utils.WIRE_COLOR_PRESETS.get(preset_name, (0.25, 0.85, 0.95))
+        brightness = self.wire_bright_slider.value() / 100.0
+        ok = display_utils.apply_tracking_display(
+            mesh,
+            cull_backfaces=self.cull_backface_cb.isChecked(),
+            color_rgb=rgb,
+            brightness=brightness,
+        )
+        if ok:
+            self.state.last_status = (
+                f"Applied front-only wireframe ({preset_name}, {self.wire_bright_slider.value()}%)."
+            )
+            self.status_label.setText(self.state.last_status)
+            self._refresh_viewport()
+
+    def _on_restore_display(self):
+        mesh = self.state.mesh_transform
+        if mesh and display_utils.restore_original_display(mesh):
+            self.state.last_status = f"Restored original wireframe display for {mesh}."
+            self.state.notify()
+            self._refresh_viewport()
+
+    # ------------------------------------------------------------------
+    # Pinning, Undo/Redo, Masks, Optics & Tracking Handlers
+    # ------------------------------------------------------------------
+
+    def _on_toggle_tool(self, checked: bool):
+        if checked:
+            if not cmds.contextInfo(_CTX_INSTANCE_NAME, exists=True):
+                cmds.geoTrackerPinContext(_CTX_INSTANCE_NAME)
+            cmds.setToolTo(_CTX_INSTANCE_NAME)
+        else:
+            cmds.setToolTo("selectSuperContext")
+
     def _on_undo(self):
         if self.state.undo():
             self._refresh_viewport()
@@ -621,11 +932,62 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         if self.state.redo():
             self._refresh_viewport()
 
+    def _jump_pin_frame(self, direction: int):
+        pinned = self.state.get_pinned_frames()
+        if not pinned:
+            self.state.last_status = "No pinned keyframes yet."
+            self.state.notify()
+            return
+        cur = self.state.current_frame()
+        if direction > 0:
+            cands = [f for f in pinned if f > cur]
+            target = cands[0] if cands else pinned[0]
+        else:
+            cands = [f for f in pinned if f < cur]
+            target = cands[-1] if cands else pinned[-1]
+        cmds.currentTime(target, edit=True)
+
     def _on_delete_pin_key(self):
         cur_f = self.state.current_frame()
         self.state.clear_frame_targets(cur_f, delete_maya_key=True)
         self.state.last_status = f"Deleted Pin Keyframe & Maya key at frame {cur_f}."
         self.state.notify()
+        self._refresh_viewport()
+
+    def _on_solve_now(self):
+        ok, _err = pnp_solver.solve_current_state(keyframe=self.state.auto_keyframe)
+        if not ok:
+            self.state.last_status = "Need Target Mesh, Camera, and at least 1 Pin on this frame."
+            self.state.notify()
+        self._refresh_viewport()
+
+    def _on_keyframe_mesh(self):
+        target = self.state.active_target_node()
+        if not target or not cmds.objExists(target):
+            self.state.last_status = "No valid target node to keyframe."
+            self.state.notify()
+            return
+        cmds.setKeyframe(target, attribute=list(AXIS_NAMES))
+        frame = self.state.current_frame()
+        self.state.last_status = f"Keyframed {target} (T/R) at frame {frame}."
+        self.state.notify()
+
+    def _on_clear_frame_pins(self):
+        self.state.clear_frame_targets()
+        self.state.last_status = f"Unpinned frame {self.state.current_frame()} (3D pins kept on mesh)."
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_clear_all_pins(self):
+        self.state.clear_all_pins()
+        self.state.last_status = "Cleared pins across all frames."
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _delete_pin(self, pin_id: int):
+        self.state.remove_pin(pin_id)
+        if self.state.auto_solve and self.state.pins:
+            pnp_solver.solve_current_state()
         self._refresh_viewport()
 
     def _on_lock_axis_toggled(self, axis: str, checked: bool):
@@ -635,6 +997,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = f"Locked axes: {', '.join(locked) if locked else 'None'}"
         self.status_label.setText(self.state.last_status)
 
+    def _on_unlock_all_axes(self):
+        for a in AXIS_NAMES:
+            self.state.locked_axes[a] = False
+        self.state.save_to_scene()
+        self.state.last_status = "Unlocked all transform axes."
+        self.state.notify()
+
     def _on_exclude_selected_faces(self):
         sel = cmds.ls(selection=True, flatten=True) or []
         face_items = [item for item in sel if ".f[" in item]
@@ -643,7 +1012,6 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.state.notify()
             return
 
-        # Auto-set Target Mesh from selected faces if not set yet!
         mesh = self.state.mesh_transform
         if not mesh or not cmds.objExists(mesh):
             first_node = face_items[0].split(".f[")[0]
@@ -739,150 +1107,80 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = "Cleared 3D Occlusion Blockers."
         self.state.notify()
 
-    def _on_load_image_plane(self):
-        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self,
-            "Select Video (.mp4/.mov) or Image Sequence Frame",
-            "",
-            "Footage (*.mp4 *.mov *.avi *.mkv *.png *.jpg *.jpeg *.tif *.tiff *.exr *.tga);;All Files (*.*)",
-        )
-        if not file_path:
+    def _on_track_zoom_toggled(self, checked: bool):
+        self.state.track_focal_length = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Variable Focal Length (Zoom Tracking) " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
+
+    def _on_lens_preset_changed(self, idx: int):
+        if idx < 0 or idx >= len(LENS_PRESETS):
             return
+        name, k1, k2 = LENS_PRESETS[idx]
+        if k1 is None or k2 is None:
+            return
+        self.state.lens_k1 = float(k1)
+        self.state.lens_k2 = float(k2)
+        self.state.save_to_scene()
+        self.state.last_status = f"Lens Preset '{name}' applied (k1={k1}, k2={k2})."
+        self.state.notify()
 
-        is_vid = camera_utils.is_video_file(file_path)
-        if is_vid:
-            self.track_progress.setVisible(True)
-            self.track_progress.setValue(0)
+    def _on_lens_changed(self, *_args):
+        self.state.lens_k1 = float(self.k1_spin.value())
+        self.state.lens_k2 = float(self.k2_spin.value())
+        self.state.save_to_scene()
+        self._sync_lens_preset_combo()
 
-        def on_extract_progress(idx: int, total: int, msg: str):
+    def _sync_lens_preset_combo(self):
+        self.lens_preset_combo.blockSignals(True)
+        matched_idx = len(LENS_PRESETS) - 1  # Custom
+        for idx, (_name, k1, k2) in enumerate(LENS_PRESETS):
+            if k1 is not None and abs(self.state.lens_k1 - k1) < 1e-4 and abs(self.state.lens_k2 - k2) < 1e-4:
+                matched_idx = idx
+                break
+        self.lens_preset_combo.setCurrentIndex(matched_idx)
+        self.lens_preset_combo.blockSignals(False)
+
+    def _on_estimate_lens(self):
+        self.state.push_undo()
+        _ok, _k1, _k2, msg = pnp_solver.estimate_lens_distortion_from_current_pins()
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_reset_lens(self):
+        self.state.lens_k1 = 0.0
+        self.state.lens_k2 = 0.0
+        self.state.save_to_scene()
+        self.state.last_status = "Reset Lens Distortion to 0.0 (No Distortion)."
+        self.state.notify()
+
+    def _on_analyze_shot(self):
+        self.track_progress.setVisible(True)
+        self.track_progress.setValue(0)
+        self.stop_track_btn.setEnabled(True)
+
+        def on_progress(idx: int, total: int, msg: str):
             pct = int(round(100.0 * idx / max(1, total)))
             self.track_progress.setValue(pct)
             self.status_label.setText(msg)
             QtWidgets.QApplication.processEvents()
 
-        selected_fps_unit = self.fps_combo.currentData() or camera_utils.DEFAULT_FPS_UNIT
-        try:
-            cam_xform, min_f, max_f, img_w, img_h = camera_utils.create_camera_from_footage(
-                file_path,
-                progress_cb=on_extract_progress if is_vid else None,
-                sequence_fps_unit=selected_fps_unit,
-            )
-        except Exception as exc:
-            self.track_progress.setVisible(False)
-            self.state.last_status = f"Failed to load footage: {exc}"
-            self.state.notify()
-            return
-        finally:
-            if is_vid:
-                self.track_progress.setVisible(False)
-
-        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
-        self.state.camera_transform = cam_xform
-        self.state.save_to_scene()
-        self._populate_cameras()
-        self.cam_combo.setCurrentText(cam_xform)
-        self.start_frame_spin.setValue(min_f)
-        self.end_frame_spin.setValue(max_f)
-        self._update_gate_indicator()
-        self.state.last_status = (
-            f"Created camera '{cam_xform}' ({img_w}x{img_h}, {self.fps_combo.currentText()}, frames {min_f}..{max_f})."
+        _ok, msg = tracker.analyze_range(
+            self.start_frame_spin.value(),
+            self.end_frame_spin.value(),
+            progress_cb=on_progress,
         )
-        self.state.notify()
-        self._refresh_viewport()
-
-    # --- Display handlers ---
-    def _on_wire_bright_changed(self, val: int):
-        self.wire_bright_val.setText(f"{val}%")
-        self._on_display_changed()
-
-    def _on_display_changed(self, *_args):
-        mesh = self.state.mesh_transform
-        if not mesh or not cmds.objExists(mesh):
-            return
-        preset_name = self.wire_color_combo.currentText()
-        rgb = display_utils.WIRE_COLOR_PRESETS.get(preset_name, (0.25, 0.85, 0.95))
-        brightness = self.wire_bright_slider.value() / 100.0
-        ok = display_utils.apply_tracking_display(
-            mesh,
-            cull_backfaces=self.cull_backface_cb.isChecked(),
-            color_rgb=rgb,
-            brightness=brightness,
-        )
-        if ok:
-            self.state.last_status = (
-                f"Applied front-only wireframe ({preset_name}, {self.wire_bright_slider.value()}%)."
-            )
-            self.status_label.setText(self.state.last_status)
-            self._refresh_viewport()
-
-    def _on_restore_display(self):
-        mesh = self.state.mesh_transform
-        if mesh and display_utils.restore_original_display(mesh):
-            self.state.last_status = f"Restored original wireframe display for {mesh}."
-            self.state.notify()
-            self._refresh_viewport()
-
-    # --- Pinning handlers ---
-    def _on_toggle_tool(self, checked: bool):
-        if checked:
-            if not cmds.contextInfo(_CTX_INSTANCE_NAME, exists=True):
-                cmds.geoTrackerPinContext(_CTX_INSTANCE_NAME)
-            cmds.setToolTo(_CTX_INSTANCE_NAME)
-        else:
-            cmds.setToolTo("selectSuperContext")
-
-    def _jump_pin_frame(self, direction: int):
-        pinned = self.state.get_pinned_frames()
-        if not pinned:
-            self.state.last_status = "No pinned keyframes yet."
-            self.state.notify()
-            return
-        cur = self.state.current_frame()
-        if direction > 0:
-            cands = [f for f in pinned if f > cur]
-            target = cands[0] if cands else pinned[0]
-        else:
-            cands = [f for f in pinned if f < cur]
-            target = cands[-1] if cands else pinned[-1]
-        cmds.currentTime(target, edit=True)
-
-    def _on_solve_now(self):
-        ok, _err = pnp_solver.solve_current_state(keyframe=self.state.auto_keyframe)
-        if not ok:
-            self.state.last_status = "Need Target Mesh, Camera, and at least 1 Pin on this frame."
-            self.state.notify()
-        self._refresh_viewport()
-
-    def _on_keyframe_mesh(self):
-        target = self.state.active_target_node()
-        if not target or not cmds.objExists(target):
-            self.state.last_status = "No valid target node to keyframe."
-            self.state.notify()
-            return
-        cmds.setKeyframe(target, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
-        frame = self.state.current_frame()
-        self.state.last_status = f"Keyframed {target} (T/R) at frame {frame}."
+        self.stop_track_btn.setEnabled(False)
+        self.track_progress.setVisible(False)
+        self.state.last_status = msg
         self.state.notify()
 
-    def _on_clear_frame_pins(self):
-        self.state.clear_frame_targets()
-        self.state.last_status = f"Unpinned frame {self.state.current_frame()} (3D pins kept on mesh)."
+    def _on_clear_cache(self):
+        tracker.clear_analysis_cache()
+        self.state.last_status = "Cleared Optical Flow analysis cache."
         self.state.notify()
-        self._refresh_viewport()
 
-    def _on_clear_all_pins(self):
-        self.state.clear_all_pins()
-        self.state.last_status = "Cleared pins across all frames."
-        self.state.notify()
-        self._refresh_viewport()
-
-    def _delete_pin(self, pin_id: int):
-        self.state.remove_pin(pin_id)
-        if self.state.auto_solve and self.state.pins:
-            pnp_solver.solve_current_state()
-        self._refresh_viewport()
-
-    # --- Tracking handlers ---
     def _run_tracking(self, start_f: int, end_f: int):
         self.track_progress.setVisible(True)
         self.track_progress.setValue(0)
@@ -894,7 +1192,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.status_label.setText(msg)
             QtWidgets.QApplication.processEvents()
 
-        ok, msg = tracker.track_range(start_f, end_f, progress_cb=on_progress)
+        _ok, msg = tracker.track_range(start_f, end_f, progress_cb=on_progress)
         self.stop_track_btn.setEnabled(False)
         self.track_progress.setVisible(False)
         self.state.last_status = msg
@@ -936,7 +1234,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.status_label.setText(msg)
             QtWidgets.QApplication.processEvents()
 
-        ok, msg = tracker.refine_between_pin_keyframes(progress_cb=on_progress)
+        _ok, msg = tracker.refine_between_pin_keyframes(progress_cb=on_progress)
         self.stop_track_btn.setEnabled(False)
         self.track_progress.setVisible(False)
         self.state.last_status = msg
@@ -944,7 +1242,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._refresh_viewport()
 
     def _on_smooth_track(self):
-        ok, msg = tracker.smooth_mesh_animation(
+        _ok, msg = tracker.smooth_mesh_animation(
             self.state.active_target_node(),
             self.start_frame_spin.value(),
             self.end_frame_spin.value(),
@@ -954,6 +1252,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
+
+    # ------------------------------------------------------------------
+    # Refresh & Window Lifecycle
+    # ------------------------------------------------------------------
 
     def _refresh_viewport(self):
         try:
@@ -970,6 +1272,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mode_cam_rb.setChecked(self.state.track_mode == "camera")
         self.mode_obj_rb.blockSignals(False)
         self.mode_cam_rb.blockSignals(False)
+
         self.keyframe_btn.setText("Key Cam" if self.state.track_mode == "camera" else "Key Mesh")
         self.undo_btn.setEnabled(self.state.can_undo())
         self.redo_btn.setEnabled(self.state.can_redo())
@@ -985,6 +1288,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.inv_mask2d_cb.setChecked(self.state.mask_2d_invert)
         self.inv_mask2d_cb.blockSignals(False)
         self.occ3d_edit.setText(", ".join(self.state.occlusion_meshes))
+
+        self.track_zoom_cb.blockSignals(True)
+        self.track_zoom_cb.setChecked(self.state.track_focal_length)
+        self.track_zoom_cb.blockSignals(False)
+        self.k1_spin.blockSignals(True)
+        self.k2_spin.blockSignals(True)
+        self.k1_spin.setValue(self.state.lens_k1)
+        self.k2_spin.setValue(self.state.lens_k2)
+        self.k1_spin.blockSignals(False)
+        self.k2_spin.blockSignals(False)
+        self._sync_lens_preset_combo()
+        self.cache_lbl.setText(f"{tracker.get_analysis_cache_count()}f cached")
 
         self._update_gate_indicator()
 
@@ -1024,7 +1339,6 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.pins_table.setCellWidget(row, 3, del_btn)
 
         pinned_frames = self.state.get_pinned_frames()
-        # Rebuild clickable Pin Keyframes bar
         while self.pin_keys_layout.count():
             child = self.pin_keys_layout.takeAt(0)
             if child.widget() is not None:
@@ -1053,11 +1367,11 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         if pins and is_pinned_f:
             self.error_label.setText(
-                f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px | Keys: {len(pinned_frames)}"
+                f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px"
             )
         elif pins:
             self.error_label.setText(
-                f"F{cur_f} [RIDING] | {len(pins)} pins (drag any to pin) | Keys: {len(pinned_frames)}"
+                f"F{cur_f} [RIDING] | {len(pins)} pins (drag any to pin)"
             )
         else:
             self.error_label.setText(f"F{cur_f} | 0 pins | Pin Keys: {len(pinned_frames)}")

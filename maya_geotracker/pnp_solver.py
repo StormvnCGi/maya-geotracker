@@ -26,6 +26,7 @@ def _compute_reprojection_errors(
     R_cv: np.ndarray,
     t_cv: np.ndarray,
     K: np.ndarray,
+    dist_coeffs: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     rvec = _matrix_to_rodrigues(R_cv)
     proj, _ = cv2.projectPoints(
@@ -33,7 +34,7 @@ def _compute_reprojection_errors(
         rvec.astype(np.float64),
         t_cv.astype(np.float64),
         K.astype(np.float64),
-        None,
+        dist_coeffs,
     )
     proj = proj.reshape(-1, 2)
     diffs = proj - img_pts
@@ -46,8 +47,9 @@ def solve_pose_from_pins(
     K: np.ndarray,
     R_init: np.ndarray,
     t_init: np.ndarray,
+    dist_coeffs: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Solve 6-DoF rigid object pose (R_cv, t_cv) for 1, 2, 3, or 4+ pins."""
+    """Solve 6-DoF rigid object pose (R_cv, t_cv) for 1, 2, 3, or 4+ pins (supports radial distortion)."""
     n = len(obj_pts)
     if n == 0:
         return R_init, t_init, np.array([], dtype=np.float64)
@@ -58,11 +60,10 @@ def solve_pose_from_pins(
         p_cv_old = R_init @ p_local + t_init
         z = max(float(p_cv_old[2, 0]), 1e-3)
         u, v = img_pts[0]
-        target_x = (u - K[0, 2]) / K[0, 0] * z
-        target_y = (v - K[1, 2]) / K[1, 1] * z
-        p_cv_new = np.array([[target_x], [target_y], [z]], dtype=np.float64)
+        rx_u, ry_u = camera_utils.undistort_pixel_to_ray(float(u), float(v), K, dist_coeffs)
+        p_cv_new = np.array([[rx_u * z], [ry_u * z], [z]], dtype=np.float64)
         t_new = t_init + (p_cv_new - p_cv_old)
-        errs = _compute_reprojection_errors(obj_pts, img_pts, R_init, t_new, K)
+        errs = _compute_reprojection_errors(obj_pts, img_pts, R_init, t_new, K, dist_coeffs)
         return R_init, t_new, errs
 
     rvec_init = _matrix_to_rodrigues(R_init)
@@ -78,7 +79,7 @@ def solve_pose_from_pins(
             rv = params[:3]
             tv = params[3:6]
             proj, _ = cv2.projectPoints(
-                obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K, None
+                obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K, dist_coeffs
             )
             reproj = (proj.reshape(-1, 2) - img_pts).flatten()
             reg = np.array([
@@ -92,12 +93,12 @@ def solve_pose_from_pins(
         res = least_squares(residuals, x0, method="lm", max_nfev=60)
         R_new = _rodrigues_to_matrix(res.x[:3])
         t_new = res.x[3:6].reshape(3, 1)
-        errs = _compute_reprojection_errors(obj_pts, img_pts, R_new, t_new, K)
+        errs = _compute_reprojection_errors(obj_pts, img_pts, R_new, t_new, K, dist_coeffs)
         return R_new, t_new, errs
 
     # 4+ Pins: try iterative PnP from current pose AND global SQPNP, pick lowest error
     best_R, best_t = R_init, t_init
-    best_errs = _compute_reprojection_errors(obj_pts, img_pts, R_init, t_init, K)
+    best_errs = _compute_reprojection_errors(obj_pts, img_pts, R_init, t_init, K, dist_coeffs)
     best_mean = float(np.mean(best_errs))
 
     try:
@@ -105,7 +106,7 @@ def solve_pose_from_pins(
             obj_pts,
             img_pts,
             K,
-            None,
+            dist_coeffs,
             rvec=rvec_init.reshape(3, 1).copy(),
             tvec=tvec_init.reshape(3, 1).copy(),
             useExtrinsicGuess=True,
@@ -113,7 +114,7 @@ def solve_pose_from_pins(
         )
         if ok and float(tv[2, 0]) > 1e-4:
             R_c = _rodrigues_to_matrix(rv)
-            errs_c = _compute_reprojection_errors(obj_pts, img_pts, R_c, tv, K)
+            errs_c = _compute_reprojection_errors(obj_pts, img_pts, R_c, tv, K, dist_coeffs)
             mean_c = float(np.mean(errs_c))
             if mean_c < best_mean:
                 best_R, best_t, best_errs, best_mean = R_c, tv, errs_c, mean_c
@@ -123,13 +124,13 @@ def solve_pose_from_pins(
     if best_mean > 2.0:
         try:
             ok, rv, tv = cv2.solvePnP(
-                obj_pts, img_pts, K, None, flags=cv2.SOLVEPNP_SQPNP
+                obj_pts, img_pts, K, dist_coeffs, flags=cv2.SOLVEPNP_SQPNP
             )
             if ok and float(tv[2, 0]) > 1e-4:
-                rv, tv = cv2.solvePnPRefineLM(obj_pts, img_pts, K, None, rv, tv)
+                rv, tv = cv2.solvePnPRefineLM(obj_pts, img_pts, K, dist_coeffs, rv, tv)
                 if float(tv[2, 0]) > 1e-4:
                     R_c = _rodrigues_to_matrix(rv)
-                    errs_c = _compute_reprojection_errors(obj_pts, img_pts, R_c, tv, K)
+                    errs_c = _compute_reprojection_errors(obj_pts, img_pts, R_c, tv, K, dist_coeffs)
                     mean_c = float(np.mean(errs_c))
                     if mean_c < best_mean:
                         best_R, best_t, best_errs, best_mean = R_c, tv, errs_c, mean_c
@@ -145,19 +146,16 @@ def solve_pose_and_focal(
     K_init: np.ndarray,
     R_init: np.ndarray,
     t_init: np.ndarray,
+    dist_coeffs: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
-    """Jointly optimize 6-DoF pose AND focal length scale factor (requires >= 4 pins).
-
-    Returns:
-        (R_new, t_new, focal_scale, errors_px)
-    """
-    R_pnp, t_pnp, errs_pnp = solve_pose_from_pins(obj_pts, img_pts, K_init, R_init, t_init)
+    """Jointly optimize 6-DoF pose AND focal length scale factor (requires >= 4 pins)."""
+    R_pnp, t_pnp, errs_pnp = solve_pose_from_pins(obj_pts, img_pts, K_init, R_init, t_init, dist_coeffs)
     if len(obj_pts) < 4:
         return R_pnp, t_pnp, 1.0, errs_pnp
 
     rv0 = _matrix_to_rodrigues(R_pnp)
     tv0 = t_pnp.reshape(3)
-    x0 = np.concatenate([rv0, tv0, [1.0]])  # params[6] = focal scale factor
+    x0 = np.concatenate([rv0, tv0, [1.0]])
 
     def residuals(params: np.ndarray) -> np.ndarray:
         rv = params[:3]
@@ -167,10 +165,9 @@ def solve_pose_and_focal(
         K_test[0, 0] *= f_scale
         K_test[1, 1] *= f_scale
         proj, _ = cv2.projectPoints(
-            obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K_test, None
+            obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K_test, dist_coeffs
         )
         reproj = (proj.reshape(-1, 2) - img_pts).flatten()
-        # Mild prior on focal scale to avoid degenerate zoom-depth trade-off
         prior = np.array([(f_scale - 1.0) * 0.5], dtype=np.float64)
         return np.concatenate([reproj, prior])
 
@@ -181,8 +178,52 @@ def solve_pose_and_focal(
     K_new[1, 1] *= f_scale
     R_new = _rodrigues_to_matrix(res.x[:3])
     t_new = res.x[3:6].reshape(3, 1)
-    errs = _compute_reprojection_errors(obj_pts, img_pts, R_new, t_new, K_new)
+    errs = _compute_reprojection_errors(obj_pts, img_pts, R_new, t_new, K_new, dist_coeffs)
     return R_new, t_new, f_scale, errs
+
+
+def estimate_lens_distortion_from_current_pins() -> Tuple[bool, float, float, str]:
+    """Estimate radial lens distortion (k1, k2) + pose jointly from >= 6 pins on current frame."""
+    state = state_mod.GeoTrackerState.instance()
+    cur_f = state.current_frame()
+    targets = state.targets_by_frame.get(cur_f, {})
+    active_pins = [p for p in state.pins if p.pin_id in targets]
+    if not state.mesh_transform or not state.camera_transform or len(active_pins) < 6:
+        return False, state.lens_k1, state.lens_k2, "Need at least 6 pins on current frame to estimate k1/k2."
+
+    view = camera_utils.get_view_for_camera(state.camera_transform)
+    K, _w, _h = camera_utils.get_viewport_intrinsics(view)
+    scale = camera_utils.get_mesh_scale(state.mesh_transform)
+    obj_pts = np.array([p.local_pos for p in active_pins], dtype=np.float64) * scale
+    img_pts = np.array(
+        [camera_utils.ray_to_cv_pixel(*targets[p.pin_id], K) for p in active_pins],
+        dtype=np.float64,
+    )
+    R_init, t_init = camera_utils.get_object_to_cv_cam(state.mesh_transform, state.camera_transform)
+    rv0 = _matrix_to_rodrigues(R_init)
+    tv0 = t_init.reshape(3)
+    x0 = np.concatenate([rv0, tv0, [state.lens_k1, state.lens_k2]])
+
+    def residuals(params: np.ndarray) -> np.ndarray:
+        rv = params[:3]
+        tv = params[3:6]
+        k1 = float(np.clip(params[6], -0.6, 0.6))
+        k2 = float(np.clip(params[7], -0.4, 0.4))
+        dc = np.array([k1, k2, 0.0, 0.0], dtype=np.float64)
+        proj, _ = cv2.projectPoints(obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K, dc)
+        reproj = (proj.reshape(-1, 2) - img_pts).flatten()
+        # Mild regularization keeps distortion physically plausible
+        reg = np.array([k1 * 1.5, k2 * 3.0], dtype=np.float64)
+        return np.concatenate([reproj, reg])
+
+    res = least_squares(residuals, x0, method="lm", max_nfev=100)
+    k1_new = float(np.clip(res.x[6], -0.6, 0.6))
+    k2_new = float(np.clip(res.x[7], -0.4, 0.4))
+    state.lens_k1 = round(k1_new, 4)
+    state.lens_k2 = round(k2_new, 4)
+    state.save_to_scene()
+    solve_current_state(keyframe=state.auto_keyframe)
+    return True, state.lens_k1, state.lens_k2, f"Estimated Lens Distortion: k1={state.lens_k1:.4f}, k2={state.lens_k2:.4f}"
 
 
 def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
@@ -206,10 +247,11 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
     )
 
     R_init, t_init = camera_utils.get_object_to_cv_cam(state.mesh_transform, state.camera_transform)
+    dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
 
     focal_note = ""
     if state.estimate_focal and len(active_pins) >= 4:
-        R_new, t_new, f_scale, errs = solve_pose_and_focal(obj_pts, img_pts, K, R_init, t_init)
+        R_new, t_new, f_scale, errs = solve_pose_and_focal(obj_pts, img_pts, K, R_init, t_init, dist_coeffs)
         cam_shapes = cmds.listRelatives(state.camera_transform, shapes=True, type="camera") or []
         if cam_shapes and abs(f_scale - 1.0) > 1e-4:
             old_fl = cmds.getAttr(f"{cam_shapes[0]}.focalLength")
@@ -220,7 +262,7 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
                 targets[p.pin_id] = (rx / f_scale, ry / f_scale)
             focal_note = f" | FL: {new_fl:.1f}mm"
     else:
-        R_new, t_new, errs = solve_pose_from_pins(obj_pts, img_pts, K, R_init, t_init)
+        R_new, t_new, errs = solve_pose_from_pins(obj_pts, img_pts, K, R_init, t_init, dist_coeffs)
 
     animated_node = camera_utils.apply_cv_pose(
         state.mesh_transform, state.camera_transform, R_new, t_new, track_mode=state.track_mode

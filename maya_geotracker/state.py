@@ -52,6 +52,11 @@ class GeoTrackerState:
         self.occlusion_meshes: List[str] = []
         self.locked_axes: Dict[str, bool] = {a: False for a in AXIS_NAMES}
 
+        # v0.6.0: Optics (Lens Distortion k1/k2 & Variable Focal Length / Zoom Tracking)
+        self.lens_k1: float = 0.0
+        self.lens_k2: float = 0.0
+        self.track_focal_length: bool = False
+
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
         self._max_undo: int = 40
@@ -287,7 +292,7 @@ class GeoTrackerState:
 
     def to_dict(self) -> dict:
         return {
-            "version": 2,
+            "version": 3,
             "mesh_transform": self.mesh_transform,
             "camera_transform": self.camera_transform,
             "track_mode": self.track_mode,
@@ -305,6 +310,9 @@ class GeoTrackerState:
             "mask_2d_invert": bool(self.mask_2d_invert),
             "occlusion_meshes": list(self.occlusion_meshes),
             "locked_axes": {a: bool(self.locked_axes.get(a, False)) for a in AXIS_NAMES},
+            "lens_k1": float(self.lens_k1),
+            "lens_k2": float(self.lens_k2),
+            "track_focal_length": bool(self.track_focal_length),
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -342,6 +350,9 @@ class GeoTrackerState:
         ]
         saved_locks = payload.get("locked_axes", {})
         self.locked_axes = {a: bool(saved_locks.get(a, False)) for a in AXIS_NAMES}
+        self.lens_k1 = float(payload.get("lens_k1", 0.0) or 0.0)
+        self.lens_k2 = float(payload.get("lens_k2", 0.0) or 0.0)
+        self.track_focal_length = bool(payload.get("track_focal_length", False))
 
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
