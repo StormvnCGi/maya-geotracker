@@ -15,7 +15,16 @@ import maya.OpenMayaUI as omui
 import maya.api.OpenMayaUI as omui2
 
 from maya_geotracker.state import GeoTrackerState, AXIS_NAMES
-from maya_geotracker import camera_utils, pnp_solver, display_utils, tracker, mesh_presets
+from maya_geotracker import (
+    camera_utils,
+    pnp_solver,
+    display_utils,
+    tracker,
+    mesh_presets,
+    texture_builder,
+    face_align,
+    exporter,
+)
 
 
 _WINDOW_INSTANCE: Optional["GeoTrackerWindow"] = None
@@ -38,7 +47,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.6"
+    WINDOW_TITLE = "Maya GeoTracker v0.7"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -110,6 +119,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.tabs.addTab(self._build_masks_tab(), "2. Masks")
         self.tabs.addTab(self._build_optics_tab(), "3. Optics & Locks")
         self.tabs.addTab(self._build_display_tab(), "4. Display")
+        self.tabs.addTab(self._build_texture_export_tab(), "5. Texture & Export")
         root.addWidget(self.tabs, 1)
 
         # === Persistent Progress & Status Bar ===
@@ -157,10 +167,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         preset_btns = QtWidgets.QHBoxLayout()
         preset_btns.setSpacing(4)
         self.create_preset_btn = QtWidgets.QPushButton("Create")
-        self.center_geo_btn = QtWidgets.QPushButton("Center Geo")
+        self.center_geo_btn = QtWidgets.QPushButton("Center")
         self.center_geo_btn.setToolTip("Move target mesh to center of camera view (KeenTools Center Geo)")
+        self.auto_align_btn = QtWidgets.QPushButton("Auto-Face")
+        self.auto_align_btn.setToolTip("1-Click Auto-Align Head/Face Mask onto detected face in current frame")
+        self.auto_align_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
         preset_btns.addWidget(self.create_preset_btn)
         preset_btns.addWidget(self.center_geo_btn)
+        preset_btns.addWidget(self.auto_align_btn)
         sg.addWidget(self.preset_combo, 2, 1)
         sg.addLayout(preset_btns, 2, 2)
         layout.addWidget(scene_grp)
@@ -577,6 +591,72 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         layout.addStretch()
         return tab
 
+    def _build_texture_export_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(10)
+        layout.setContentsMargins(8, 10, 8, 10)
+
+        # --- 1. Texture Builder (KeenTools TextureBuilder style) ---
+        tex_grp = QtWidgets.QGroupBox("1. Texture Builder (Project Footage onto Mesh UVs)")
+        tl = QtWidgets.QGridLayout(tex_grp)
+        tl.setSpacing(6)
+
+        tex_desc = QtWidgets.QLabel(
+            "Project color footage back onto your tracked mesh UVs to create a clean unwrapped texture "
+            "(great for beauty cleanup, paint-out, and projection). Multi-frame blends all Pin Keyframes."
+        )
+        tex_desc.setWordWrap(True)
+        tex_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        tl.addWidget(tex_desc, 0, 0, 1, 3)
+
+        tl.addWidget(QtWidgets.QLabel("Source Frames:"), 1, 0)
+        self.tex_frames_combo = QtWidgets.QComboBox()
+        self.tex_frames_combo.addItems([
+            "Current Frame Only",
+            "Blend All Pin Keyframes (Multi-Angle)",
+        ])
+        tl.addWidget(self.tex_frames_combo, 1, 1, 1, 2)
+
+        tl.addWidget(QtWidgets.QLabel("Resolution:"), 2, 0)
+        self.tex_res_combo = QtWidgets.QComboBox()
+        self.tex_res_combo.addItems(["1024 x 1024 (1K)", "2048 x 2048 (2K)", "4096 x 4096 (4K)"])
+        self.tex_res_combo.setCurrentIndex(1)
+        self.tex_assign_rs_cb = QtWidgets.QCheckBox("Auto-Assign Redshift Material")
+        self.tex_assign_rs_cb.setChecked(True)
+        tl.addWidget(self.tex_res_combo, 2, 1)
+        tl.addWidget(self.tex_assign_rs_cb, 2, 2)
+
+        self.bake_tex_btn = QtWidgets.QPushButton("Bake Texture from Footage...")
+        self.bake_tex_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
+        self.bake_tex_btn.setMinimumHeight(30)
+        tl.addWidget(self.bake_tex_btn, 3, 0, 1, 3)
+        layout.addWidget(tex_grp)
+
+        # --- 2. 1-Click VFX Pipeline Export ---
+        exp_grp = QtWidgets.QGroupBox("2. VFX Pipeline Export (Camera + Tracked Mesh)")
+        el = QtWidgets.QVBoxLayout(exp_grp)
+        exp_desc = QtWidgets.QLabel(
+            "Exports using the Start/End frame range from Tab 1. "
+            "Alembic & FBX include both Camera and Target Mesh; Nuke .chan exports the active tracked node + vFOV."
+        )
+        exp_desc.setWordWrap(True)
+        exp_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        el.addWidget(exp_desc)
+
+        exp_row = QtWidgets.QHBoxLayout()
+        self.exp_abc_btn = QtWidgets.QPushButton("Export Alembic (.abc)...")
+        self.exp_fbx_btn = QtWidgets.QPushButton("Export FBX (.fbx)...")
+        self.exp_chan_btn = QtWidgets.QPushButton("Export Nuke (.chan)...")
+        exp_row.addWidget(self.exp_abc_btn)
+        exp_row.addWidget(self.exp_fbx_btn)
+        exp_row.addWidget(self.exp_chan_btn)
+        el.addLayout(exp_row)
+        layout.addWidget(exp_grp)
+
+        layout.addStretch()
+        return tab
+
     # ------------------------------------------------------------------
     # Signals & Event Wiring
     # ------------------------------------------------------------------
@@ -590,6 +670,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.pick_mesh_btn.clicked.connect(self._on_pick_mesh)
         self.create_preset_btn.clicked.connect(self._on_create_preset)
         self.center_geo_btn.clicked.connect(self._on_center_geo)
+        self.auto_align_btn.clicked.connect(self._on_auto_align_face)
         self.active_cam_btn.clicked.connect(self._on_pick_active_cam)
         self.cam_combo.currentTextChanged.connect(self._on_camera_changed)
 
@@ -643,6 +724,11 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.stop_track_btn.clicked.connect(self._on_stop_tracking)
         self.refine_btn.clicked.connect(self._on_refine_between_pins)
         self.smooth_btn.clicked.connect(self._on_smooth_track)
+
+        self.bake_tex_btn.clicked.connect(self._on_bake_texture)
+        self.exp_abc_btn.clicked.connect(self._on_export_alembic)
+        self.exp_fbx_btn.clicked.connect(self._on_export_fbx)
+        self.exp_chan_btn.clicked.connect(self._on_export_nuke_chan)
 
     # ------------------------------------------------------------------
     # Maya ScriptJobs & Scene Sync
@@ -825,6 +911,95 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.state.last_status = f"Centered '{mesh}' in front of '{cam}'."
             self.state.notify()
             self._refresh_viewport()
+
+    def _on_auto_align_face(self):
+        _ok, msg = face_align.auto_align_face_at_current_frame()
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    # --- Texture Builder & Export handlers (v0.7) ---
+    def _on_bake_texture(self):
+        out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save Baked UV Texture",
+            "geoTrack_baked_texture.png",
+            "PNG Image (*.png);;JPEG Image (*.jpg);;TIFF Image (*.tif)",
+        )
+        if not out_path:
+            return
+
+        if self.tex_frames_combo.currentIndex() == 1:
+            frames = self.state.get_pinned_frames() or [self.state.current_frame()]
+        else:
+            frames = [self.state.current_frame()]
+
+        res_map = {0: 1024, 1: 2048, 2: 4096}
+        tex_size = res_map.get(self.tex_res_combo.currentIndex(), 2048)
+
+        self.track_progress.setVisible(True)
+        self.track_progress.setValue(0)
+
+        def on_prog(idx: int, total: int, msg: str):
+            pct = int(round(100.0 * idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        try:
+            ok, msg = texture_builder.bake_texture_from_frames(
+                out_path, frames, tex_size=tex_size, progress_cb=on_prog
+            )
+        except Exception as exc:
+            ok, msg = False, f"Texture bake error: {exc}"
+        finally:
+            self.track_progress.setVisible(False)
+        if ok and self.tex_assign_rs_cb.isChecked():
+            ok_m, msg_m = texture_builder.assign_redshift_texture_material(
+                self.state.mesh_transform, out_path
+            )
+            if ok_m:
+                msg = f"{msg} | {msg_m}"
+
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_export_alembic(self):
+        out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Alembic (.abc)", "geoTrack_export.abc", "Alembic (*.abc)"
+        )
+        if not out_path:
+            return
+        _ok, msg = exporter.export_alembic(
+            out_path, self.start_frame_spin.value(), self.end_frame_spin.value()
+        )
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_export_fbx(self):
+        out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export FBX (.fbx)", "geoTrack_export.fbx", "FBX (*.fbx)"
+        )
+        if not out_path:
+            return
+        _ok, msg = exporter.export_fbx(
+            out_path, self.start_frame_spin.value(), self.end_frame_spin.value()
+        )
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_export_nuke_chan(self):
+        out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Nuke (.chan)", "geoTrack_camera.chan", "Nuke Chan (*.chan);;Text (*.txt)"
+        )
+        if not out_path:
+            return
+        _ok, msg = exporter.export_nuke_chan(
+            out_path, self.start_frame_spin.value(), self.end_frame_spin.value()
+        )
+        self.state.last_status = msg
+        self.state.notify()
 
     def _on_load_image_plane(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
