@@ -19,6 +19,8 @@ CUSTOM_PRESETS_DIR = os.path.join(ASSETS_DIR, "custom")
 ICT_HEAD_OBJ = os.path.join(ASSETS_DIR, "ict_vfx_head.obj")
 ICT_FACS_NPZ = os.path.join(ASSETS_DIR, "ict_vfx_head_facs.npz")
 ICT_IDENTITY_NPZ = os.path.join(ASSETS_DIR, "ict_vfx_head_identity.npz")
+YUNET_ONNX = os.path.join(ASSETS_DIR, "face_detection_yunet_2023mar.onnx")
+PFLD_ONNX = os.path.join(ASSETS_DIR, "pfld_landmarks.onnx")
 
 PRESET_ID_ATTR = "geoTrackPresetId"
 SOURCE_VERT_MAP_ATTR = "geoTrackSourceVertMap"
@@ -228,24 +230,43 @@ def _create_human_head(name: str = "geoTrack_HumanHead") -> str:
 
 
 def _create_human_face_mask(name: str = "geoTrack_FaceMask") -> str:
-    """Create a clean KeenTools-style front-only face mask from ICT-FaceKit (with 1:1 FACS vert map)."""
+    """Create a clean KeenTools-style front-only face mask with smooth edge-loop border and 1:1 FACS vert map."""
     if os.path.isfile(ICT_HEAD_OBJ):
         verts_np, uvs_np, faces = _parse_obj(ICT_HEAD_OBJ)
         if len(verts_np) > 0 and faces:
-            # Slice cleanly behind cheeks/temples and above lower neck, keeping forehead/eyes/nose/mouth/chin
             front_faces: List[List[Tuple[int, int]]] = []
             used_v = set()
             used_uv = set()
-            for fv in faces:
-                vis = [vi for vi, _ in fv]
-                avg_z = float(np.mean(verts_np[vis, 2]))
-                avg_y = float(np.mean(verts_np[vis, 1]))
-                if avg_z >= 2.2 and avg_y >= -4.8:
+
+            # Prefer curated topological edge-loop face IDs stored in ICT_IDENTITY_NPZ
+            fm_face_indices = None
+            if os.path.isfile(ICT_IDENTITY_NPZ):
+                try:
+                    with np.load(ICT_IDENTITY_NPZ, allow_pickle=False) as d:
+                        if "facemask_face_ids" in d:
+                            fm_face_indices = [int(i) for i in d["facemask_face_ids"].tolist() if 0 <= int(i) < len(faces)]
+                except Exception:
+                    fm_face_indices = None
+
+            if fm_face_indices:
+                for fi in fm_face_indices:
+                    fv = faces[fi]
                     front_faces.append(fv)
                     for vi, vti in fv:
                         used_v.add(vi)
                         if vti >= 0:
                             used_uv.add(vti)
+            else:
+                for fv in faces:
+                    vis = [vi for vi, _ in fv]
+                    avg_z = float(np.mean(verts_np[vis, 2]))
+                    avg_y = float(np.mean(verts_np[vis, 1]))
+                    if avg_z >= 2.02 and avg_y >= -5.72:
+                        front_faces.append(fv)
+                        for vi, vti in fv:
+                            used_v.add(vi)
+                            if vti >= 0:
+                                used_uv.add(vti)
 
             if front_faces:
                 source_vert_map = sorted(used_v)

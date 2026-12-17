@@ -3,7 +3,7 @@
 import json
 import math
 import os
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import cv2
@@ -11,27 +11,45 @@ from scipy.optimize import least_squares
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om2
+import maya.api.OpenMayaUI as omui2
 
 import maya_geotracker.state as state_mod
-from maya_geotracker import camera_utils, mesh_presets
+from maya_geotracker import camera_utils, mesh_presets, tracker
 
 
-# Cached raw archive: (neutral_verts (N_full, 3) float64, deltas (K, N_full, 3) float64)
-_IDENTITY_ARCHIVE_CACHE: Optional[Tuple[np.ndarray, np.ndarray]] = None
+# Cached raw archive: (neutral_verts (N_full, 3) float64, deltas (K, N_full, 3) float64, lm68_vert_ids (68,))
+_IDENTITY_ARCHIVE_CACHE: Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]] = None
+_PFLD_NET_CACHE = None
+
+# Official WFLW 98-point -> Multi-PIE / iBUG 68-point mapping
+_WFLW_98_TO_IBUG_68 = [
+    0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32,
+    33, 34, 35, 36, 37, 42, 43, 44, 45, 46,
+    51, 52, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, 63, 64, 65, 67, 68, 69, 71, 72, 73, 75,
+    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
+    88, 89, 90, 91, 92, 93, 94, 95,
+]
 
 
 def _get_identity_archive() -> Tuple[np.ndarray, np.ndarray]:
     global _IDENTITY_ARCHIVE_CACHE
     if _IDENTITY_ARCHIVE_CACHE is not None:
-        return _IDENTITY_ARCHIVE_CACHE
+        return _IDENTITY_ARCHIVE_CACHE[0], _IDENTITY_ARCHIVE_CACHE[1]
     npz_path = mesh_presets.ICT_IDENTITY_NPZ
     if not os.path.isfile(npz_path):
         raise RuntimeError(f"Missing identity basis file: {npz_path}")
     with np.load(npz_path, allow_pickle=False) as data:
         neutral = np.asarray(data["neutral_verts"], dtype=np.float64)
         deltas = np.asarray(data["deltas"], dtype=np.float64)
-    _IDENTITY_ARCHIVE_CACHE = (neutral, deltas)
-    return _IDENTITY_ARCHIVE_CACHE
+        lm68 = np.asarray(data["lm68_vert_ids"], dtype=np.int32) if "lm68_vert_ids" in data else None
+    _IDENTITY_ARCHIVE_CACHE = (neutral, deltas, lm68)
+    return neutral, deltas
+
+
+def _get_lm68_ids_full() -> Optional[np.ndarray]:
+    _get_identity_archive()
+    return _IDENTITY_ARCHIVE_CACHE[2] if _IDENTITY_ARCHIVE_CACHE is not None else None
 
 
 def _find_editable_mesh_shape(mesh_transform: str) -> str:
@@ -227,12 +245,14 @@ def apply_identity_coeffs(
 
     if update_pins:
         state = state_mod.GeoTrackerState.instance()
+        n_verts = len(V_new)
         for pin in state.pins:
             if pin.tri_verts is not None and pin.tri_bary is not None:
                 v0, v1, v2 = pin.tri_verts
                 b0, b1, b2 = pin.tri_bary
-                p_new = b0 * V_new[v0] + b1 * V_new[v1] + b2 * V_new[v2]
-                pin.local_pos = (float(p_new[0]), float(p_new[1]), float(p_new[2]))
+                if 0 <= v0 < n_verts and 0 <= v1 < n_verts and 0 <= v2 < n_verts:
+                    p_new = b0 * V_new[v0] + b1 * V_new[v1] + b2 * V_new[v2]
+                    pin.local_pos = (float(p_new[0]), float(p_new[1]), float(p_new[2]))
 
     return True
 
@@ -466,3 +486,302 @@ def reset_face_shape(mesh_transform: str) -> Tuple[bool, str]:
     state.save_to_scene()
     state.notify()
     return True, state.last_status
+
+
+# ---------------------------------------------------------------------------
+# 1-Click Neural Auto-Reshape (YuNet + PFLD 68-Landmark 3DMM Solver)
+# ---------------------------------------------------------------------------
+
+def _get_pfld_net():
+    global _PFLD_NET_CACHE
+    if _PFLD_NET_CACHE is not None:
+        return _PFLD_NET_CACHE
+    if not os.path.isfile(mesh_presets.PFLD_ONNX):
+        return None
+    net = cv2.dnn.readNetFromONNX(mesh_presets.PFLD_ONNX)
+    _PFLD_NET_CACHE = net
+    return net
+
+
+def get_mesh_68_landmark_indices(mesh_transform: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (lm_slot_indices (M,), mesh_vert_indices (M,)) for ICT Head or Face Mask."""
+    lm68_full = _get_lm68_ids_full()
+    if lm68_full is None or len(lm68_full) != 68:
+        raise RuntimeError("Missing 68-landmark vertex map in ict_vfx_head_identity.npz.")
+
+    n_v = _get_mesh_vertex_count(mesh_transform)
+    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
+        raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
+        vmap = json.loads(raw)
+        if isinstance(vmap, list) and len(vmap) == n_v:
+            orig_to_sub = {int(ov): int(nv) for nv, ov in enumerate(vmap)}
+            slots = []
+            m_verts = []
+            for slot_idx, orig_vid in enumerate(lm68_full):
+                sub_vid = orig_to_sub.get(int(orig_vid))
+                if sub_vid is not None:
+                    slots.append(slot_idx)
+                    m_verts.append(sub_vid)
+            return np.array(slots, dtype=np.int32), np.array(m_verts, dtype=np.int32)
+
+    return np.arange(68, dtype=np.int32), lm68_full.astype(np.int32)
+
+
+def detect_68_landmarks_2d(
+    bgr_img: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray]]:
+    """Detect face via YuNet and extract 68 Multi-PIE 2D landmarks via PFLD ONNX."""
+    from maya_geotracker import face_align
+
+    yh = face_align._detect_face_yunet(bgr_img)
+    if yh is None:
+        return None
+    bbox, lm5_2d, _score = yh
+    net = _get_pfld_net()
+    if net is None:
+        return None
+
+    bx, by, bw, bh = bbox
+    side = max(16, int(round(max(bw, bh) * 1.25)))
+    cx = int(round(bx + bw * 0.5))
+    cy = int(round(by + bh * 0.54))
+    x0, y0 = cx - side // 2, cy - side // 2
+    x1, y1 = x0 + side, y0 + side
+
+    img_h, img_w = bgr_img.shape[:2]
+    pad_l = max(0, -x0)
+    pad_t = max(0, -y0)
+    pad_r = max(0, x1 - img_w)
+    pad_b = max(0, y1 - img_h)
+    crop = bgr_img[max(0, y0):min(img_h, y1), max(0, x0):min(img_w, x1)]
+    if crop.size == 0:
+        return None
+    if pad_l or pad_t or pad_r or pad_b:
+        crop = cv2.copyMakeBorder(crop, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+
+    # Gently brighten very dark chiaroscuro crops for stable jawline/brow prediction
+    if float(np.mean(crop)) < 50.0:
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        l_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
+        crop_in = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    else:
+        crop_in = crop
+
+    blob = cv2.dnn.blobFromImage(
+        crop_in, scalefactor=1.0 / 255.0, size=(112, 112), mean=(0, 0, 0), swapRB=True, crop=False
+    )
+    net.setInput(blob)
+    out_names = net.getUnconnectedOutLayersNames()
+    # Select the 196-element (98*2) or 136-element (68*2) coordinate output layer
+    outs = net.forward(out_names)
+    coord_arr = min(outs, key=lambda a: abs(a.size - 196) if a.size in (136, 196) else 10**9).flatten()
+
+    pts_norm = coord_arr.reshape(-1, 2).astype(np.float64)
+    if len(pts_norm) == 98:
+        pts68_norm = pts_norm[_WFLW_98_TO_IBUG_68]
+    else:
+        pts68_norm = pts_norm[:68]
+
+    pts68_img = np.column_stack([
+        float(x0) + pts68_norm[:, 0] * float(side),
+        float(y0) + pts68_norm[:, 1] * float(side),
+    ])
+    return bbox, pts68_img, lm5_2d
+
+
+def auto_reshape_from_footage(
+    frames: Optional[List[int]] = None,
+    rigidity: Optional[float] = None,
+    keyframe: bool = True,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[bool, float, str]:
+    """1-Click Auto-Reshape: detect 68 landmarks across 1 or more frames and solve 3DMM identity shape."""
+    from maya_geotracker import face_align
+
+    state = state_mod.GeoTrackerState.instance()
+    mesh = state.mesh_transform
+    cam = state.camera_transform
+
+    if not mesh or not cmds.objExists(mesh) or not cam or not cmds.objExists(cam):
+        return False, 0.0, "Select a valid Target Mesh and Camera first."
+    if not is_reshapable_mesh(mesh):
+        return False, 0.0, "Auto-Reshape supports 'Head (VFX Clean)' and 'Face Mask (VFX Front)' presets."
+    if _get_pfld_net() is None:
+        return False, 0.0, "Missing 68-landmark ONNX model (assets/pfld_landmarks.onnx)."
+
+    img_plane = tracker.get_camera_image_plane(cam)
+    if not img_plane:
+        return False, 0.0, f"No Image Plane found on camera '{cam}'."
+
+    cur_f = state.current_frame()
+    target_frames = [int(f) for f in frames] if frames else [cur_f]
+
+    V_neutral, basis = load_identity_basis(mesh)
+    lm_slots, mesh_vids = get_mesh_68_landmark_indices(mesh)
+    if len(lm_slots) < 12:
+        return False, 0.0, "Too few facial landmarks mapped on this mesh."
+
+    k_cnt = basis.shape[0]
+    scale = camera_utils.get_mesh_scale(mesh)
+    p0_lm = V_neutral[mesh_vids] * scale           # (M, 3)
+    d_lm = basis[:, mesh_vids, :] * scale          # (K, M, 3)
+    d_lm = np.transpose(d_lm, (1, 0, 2))           # (M, K, 3)
+
+    # Landmark weights: high on inner eyes/brows/nose/outer-mouth, softer on bearded jawline & inner lips
+    w_full = np.ones(68, dtype=np.float64)
+    w_full[0:17] = 0.55
+    w_full[60:68] = 0.40
+    lm_w = w_full[lm_slots]
+
+    dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
+    has_dist = dist_coeffs is not None
+    k1 = float(dist_coeffs[0]) if has_dist else 0.0
+    k2 = float(dist_coeffs[1]) if has_dist else 0.0
+    obj_5_init = face_align._get_mesh_5_landmarks_3d(mesh) * scale
+
+    frame_obs = []
+    for idx_f, f_num in enumerate(target_frames):
+        if progress_cb:
+            progress_cb(idx_f, len(target_frames) + 1, f"Detecting 68 landmarks on F{f_num}...")
+        img_path = tracker.resolve_image_path_for_frame(img_plane, f_num)
+        if not img_path:
+            continue
+        bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
+        if bgr is None:
+            continue
+        det = detect_68_landmarks_2d(bgr)
+        if det is None:
+            continue
+        _bbox, lm68_2d, lm5_2d = det
+        img_h, img_w = bgr.shape[:2]
+        K_f = tracker.get_image_plate_intrinsics(cam, img_w, img_h)
+
+        # Robust front-facing initial pose from 5 YuNet landmarks
+        pnp_5 = face_align._solve_pnp_from_5_landmarks(obj_5_init, lm5_2d, K_f, dist_coeffs)
+        if pnp_5 is None:
+            continue
+        R_0, t_0, _err5 = pnp_5
+        rv_0, _ = cv2.Rodrigues(R_0)
+        frame_obs.append({
+            "frame": f_num,
+            "obs_uv": lm68_2d[lm_slots],
+            "K": K_f,
+            "rvec0": rv_0.reshape(3),
+            "tvec0": t_0.reshape(3),
+        })
+
+    if not frame_obs:
+        return False, 0.0, "No face detected in the selected frame(s) for Auto-Reshape."
+
+    if progress_cb:
+        progress_cb(len(target_frames), len(target_frames) + 1, f"Fitting 3DMM shape across {len(frame_obs)} frame(s)...")
+
+    rig_val = float(rigidity) if rigidity is not None else float(state.reshape_rigidity)
+    prior_w = rig_val * math.sqrt(float(len(frame_obs))) * 3.0
+
+    beta0 = np.zeros(k_cnt, dtype=np.float64)
+    if state.identity_coeffs:
+        n_copy = min(k_cnt, len(state.identity_coeffs))
+        beta0[:n_copy] = np.clip(state.identity_coeffs[:n_copy], -3.0, 3.0)
+
+    n_frames = len(frame_obs)
+    pose_dim = n_frames * 6
+    x0 = np.concatenate(
+        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_obs] + [beta0]
+    )
+    lb = np.full_like(x0, -np.inf)
+    ub = np.full_like(x0, np.inf)
+    lb[pose_dim:] = -3.0
+    ub[pose_dim:] = 3.0
+
+    def residuals(params: np.ndarray) -> np.ndarray:
+        beta = params[pose_dim:]
+        P_lm = p0_lm + np.einsum("k,mkc->mc", beta, d_lm)
+        parts = []
+        for m, fd in enumerate(frame_obs):
+            rv = params[m * 6: m * 6 + 3]
+            tv = params[m * 6 + 3: m * 6 + 6]
+            R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
+            P_cv = (P_lm @ R_m.T) + tv.reshape(1, 3)
+            z = np.maximum(P_cv[:, 2], 1e-4)
+            xn = P_cv[:, 0] / z
+            yn = P_cv[:, 1] / z
+            if has_dist:
+                r2 = xn * xn + yn * yn
+                rad = 1.0 + k1 * r2 + k2 * r2 * r2
+                xn = xn * rad
+                yn = yn * rad
+            K_m = fd["K"]
+            u_hat = K_m[0, 0] * xn + K_m[0, 2]
+            v_hat = K_m[1, 1] * yn + K_m[1, 2]
+            obs = fd["obs_uv"]
+            diff = np.empty(len(obs) * 2, dtype=np.float64)
+            diff[0::2] = (u_hat - obs[:, 0]) * lm_w
+            diff[1::2] = (v_hat - obs[:, 1]) * lm_w
+            parts.append(diff)
+
+        parts.append(beta * prior_w)
+        return np.concatenate(parts)
+
+    sol = least_squares(
+        residuals,
+        x0,
+        bounds=(lb, ub),
+        method="trf",
+        loss="soft_l1",
+        f_scale=4.0,
+        max_nfev=60,
+    )
+
+    state.push_undo()
+    bind_pins_to_surface(mesh, state.pins)
+    beta_new = np.clip(sol.x[pose_dim:], -3.0, 3.0)
+    state.identity_coeffs = [float(v) for v in beta_new]
+    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=True)
+
+    # Apply pose at current frame (if detected) or first detected frame without clobbering tracked range
+    apply_m = 0
+    for m, fd in enumerate(frame_obs):
+        if fd["frame"] == cur_f:
+            apply_m = m
+            break
+    fd_apply = frame_obs[apply_m]
+    rv_a = sol.x[apply_m * 6: apply_m * 6 + 3]
+    tv_a = sol.x[apply_m * 6 + 3: apply_m * 6 + 6].reshape(3, 1)
+    R_a, _ = cv2.Rodrigues(rv_a.reshape(3, 1))
+    if fd_apply["frame"] != cur_f:
+        cmds.currentTime(fd_apply["frame"], edit=True)
+    animated_node = camera_utils.apply_cv_pose(mesh, cam, R_a, tv_a, track_mode=state.track_mode)
+    if keyframe or state.auto_keyframe:
+        cmds.setKeyframe(animated_node, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+    if state.current_frame() != cur_f:
+        cmds.currentTime(cur_f, edit=True)
+
+    # Measure unweighted mean pixel error across sampled frames
+    P_final = p0_lm + np.einsum("k,mkc->mc", beta_new, d_lm)
+    all_errs: List[float] = []
+    for m, fd in enumerate(frame_obs):
+        rv_m = sol.x[m * 6: m * 6 + 3].reshape(3, 1)
+        tv_m = sol.x[m * 6 + 3: m * 6 + 6].reshape(3, 1)
+        proj, _ = cv2.projectPoints(P_final, rv_m, tv_m, fd["K"], dist_coeffs)
+        errs = np.linalg.norm(proj.reshape(-1, 2) - fd["obs_uv"], axis=1)
+        all_errs.extend(errs.tolist())
+
+    mean_err = float(np.mean(all_errs)) if all_errs else 0.0
+    beta_norm = float(np.linalg.norm(beta_new))
+    if progress_cb:
+        progress_cb(len(target_frames) + 1, len(target_frames) + 1, "Auto-Reshape done!")
+    try:
+        omui2.M3dView.active3dView().refresh(False, True)
+    except Exception:
+        pass
+
+    msg = (
+        f"Auto-Reshaped '{mesh}' ({len(frame_obs)} frame(s), {len(lm_slots)} landmarks) | "
+        f"Err: {mean_err:.1f} px | Shape ||b||={beta_norm:.2f}"
+    )
+    state.last_status = msg
+    state.save_to_scene()
+    state.notify()
+    return True, mean_err, msg

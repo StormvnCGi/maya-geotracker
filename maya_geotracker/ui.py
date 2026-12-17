@@ -76,7 +76,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.9.1"
+    WINDOW_TITLE = "Maya GeoTracker v0.9.2"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -646,6 +646,23 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         rs_rig_row.addWidget(self.reshape_rigidity_combo, 1)
         rsl.addLayout(rs_rig_row)
 
+        auto_rs_row = QtWidgets.QHBoxLayout()
+        self.auto_reshape_cur_btn = QtWidgets.QPushButton("Auto-Reshape (This Frame)")
+        self.auto_reshape_cur_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
+        self.auto_reshape_cur_btn.setMinimumHeight(28)
+        self.auto_reshape_cur_btn.setToolTip(
+            "1-Click AI 68-landmark face detection & automatic 3DMM shape fitting on the current frame (no Pins needed)"
+        )
+        self.auto_reshape_multi_btn = QtWidgets.QPushButton("Auto-Reshape (Multi-Frame)")
+        self.auto_reshape_multi_btn.setStyleSheet("background-color: #1f7a6e; color: white; font-weight: bold;")
+        self.auto_reshape_multi_btn.setMinimumHeight(28)
+        self.auto_reshape_multi_btn.setToolTip(
+            "Sample up to 5 frames across Start..End and fit 3D facial proportions from multiple angles automatically"
+        )
+        auto_rs_row.addWidget(self.auto_reshape_cur_btn)
+        auto_rs_row.addWidget(self.auto_reshape_multi_btn)
+        rsl.addLayout(auto_rs_row)
+
         rs_btn_row = QtWidgets.QHBoxLayout()
         self.reshape_face_btn = QtWidgets.QPushButton("Reshape Face from Pins (Multi-Angle)")
         self.reshape_face_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
@@ -949,6 +966,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.analyze_btn.clicked.connect(self._on_analyze_shot)
         self.clear_cache_btn.clicked.connect(self._on_clear_cache)
 
+        self.auto_reshape_cur_btn.clicked.connect(self._on_auto_reshape_current)
+        self.auto_reshape_multi_btn.clicked.connect(self._on_auto_reshape_multi)
         self.live_reshape_cb.toggled.connect(self._on_live_reshape_toggled)
         self.reshape_rigidity_combo.currentIndexChanged.connect(self._on_reshape_rigidity_changed)
         self.reshape_face_btn.clicked.connect(self._on_reshape_face)
@@ -1795,6 +1814,54 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     # Deformable BlendShape FaceTrack Handlers (v0.9)
     # ------------------------------------------------------------------
 
+    def _on_auto_reshape_current(self):
+        rig = float(self.reshape_rigidity_combo.currentData() or self.state.reshape_rigidity or 3.5)
+        _ok, _err, msg = face_reshape.auto_reshape_from_footage(
+            frames=[self.state.current_frame()],
+            rigidity=rig,
+            keyframe=self.state.auto_keyframe,
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_auto_reshape_multi(self):
+        f0 = int(self.start_frame_spin.value())
+        f1 = int(self.end_frame_spin.value())
+        lo, hi = min(f0, f1), max(f0, f1)
+        if hi - lo <= 4:
+            sample_frames = list(range(lo, hi + 1))
+        else:
+            step = float(hi - lo) / 4.0
+            sample_frames = sorted({int(round(lo + i * step)) for i in range(5)})
+            cur_f = self.state.current_frame()
+            if lo <= cur_f <= hi and cur_f not in sample_frames:
+                sample_frames.append(cur_f)
+                sample_frames.sort()
+
+        rig = float(self.reshape_rigidity_combo.currentData() or self.state.reshape_rigidity or 3.5)
+        self.track_progress.setVisible(True)
+        self.track_progress.setValue(0)
+
+        def on_prog(idx: int, total: int, msg: str):
+            pct = int(round(100.0 * idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        try:
+            _ok, _err, msg = face_reshape.auto_reshape_from_footage(
+                frames=sample_frames,
+                rigidity=rig,
+                keyframe=self.state.auto_keyframe,
+                progress_cb=on_prog,
+            )
+        finally:
+            self.track_progress.setVisible(False)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
     def _on_live_reshape_toggled(self, checked: bool):
         self.state.live_reshape_face = bool(checked)
         self.state.save_to_scene()
@@ -2011,6 +2078,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.reshape_rigidity_combo.blockSignals(False)
 
         can_rs = face_reshape.is_reshapable_mesh(self.state.mesh_transform)
+        self.auto_reshape_cur_btn.setEnabled(can_rs)
+        self.auto_reshape_multi_btn.setEnabled(can_rs)
         self.reshape_face_btn.setEnabled(can_rs)
         self.reset_shape_btn.setEnabled(can_rs)
         self.live_reshape_cb.setEnabled(can_rs)
