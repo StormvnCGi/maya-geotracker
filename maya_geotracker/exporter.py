@@ -6,7 +6,7 @@ from typing import Tuple
 
 import maya.cmds as cmds
 
-from maya_geotracker.state import GeoTrackerState
+import maya_geotracker.state as state_mod
 
 
 def _ensure_dir(path: str) -> None:
@@ -15,7 +15,7 @@ def _ensure_dir(path: str) -> None:
         os.makedirs(d, exist_ok=True)
 
 
-def _get_export_nodes(state: GeoTrackerState):
+def _get_export_nodes(state: "state_mod.GeoTrackerState"):
     nodes = [n for n in (state.camera_transform, state.mesh_transform) if n and cmds.objExists(n)]
     if state.mesh_transform:
         loc_grp = f"{state.mesh_transform}_pinLocators_GRP"
@@ -26,7 +26,7 @@ def _get_export_nodes(state: GeoTrackerState):
 
 def export_alembic(output_path: str, start_frame: int, end_frame: int) -> Tuple[bool, str]:
     """Export Camera + Target Mesh (+ Pin Locators if present) to Alembic (.abc)."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     nodes = _get_export_nodes(state)
     if not nodes:
         return False, "No valid Camera or Target Mesh to export."
@@ -52,7 +52,7 @@ def export_alembic(output_path: str, start_frame: int, end_frame: int) -> Tuple[
 
 def export_fbx(output_path: str, start_frame: int, end_frame: int) -> Tuple[bool, str]:
     """Export Camera + Target Mesh (+ Pin Locators if present) to FBX (.fbx)."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     nodes = _get_export_nodes(state)
     if not nodes:
         return False, "No valid Camera or Target Mesh to export."
@@ -83,7 +83,7 @@ def export_fbx(output_path: str, start_frame: int, end_frame: int) -> Tuple[bool
 
 def export_nuke_chan(output_path: str, start_frame: int, end_frame: int) -> Tuple[bool, str]:
     """Export active animated node (Camera or Mesh) to Nuke .chan format: frame tx ty tz rx ry rz vfov."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     node = state.active_target_node()
     if not node or not cmds.objExists(node):
         return False, "No valid target node (Camera/Mesh) to export."
@@ -133,7 +133,7 @@ def create_locators_from_pins(
         bake_world_space: If False, parents locators under Target Mesh (live follow).
                           If True, bakes world-space T/R keyframes across [start_frame, end_frame].
     """
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
     if not mesh or not cmds.objExists(mesh):
         return False, "Select a valid Target Mesh first."
@@ -195,14 +195,20 @@ def create_locators_from_pins(
     return True, f"Baked {len(created)} world-space 3D Locator(s) (F{f0}..{f1}) in '{grp_name}'."
 
 
-def export_after_effects_ma(output_path: str, start_frame: int, end_frame: int) -> Tuple[bool, str]:
+def export_after_effects_ma(
+    output_path: str,
+    start_frame: int,
+    end_frame: int,
+    world_scale: float = 1.0,
+) -> Tuple[bool, str]:
     """Export a clean Maya ASCII (.ma) containing baked Camera + `null_*` 3D Locators for After Effects."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     cam = state.camera_transform
     mesh = state.mesh_transform
     if not cam or not cmds.objExists(cam):
         return False, "Select a valid Camera first."
 
+    s = float(world_scale) if float(world_scale) > 0.0 else 1.0
     f0, f1 = min(int(start_frame), int(end_frame)), max(int(start_frame), int(end_frame))
     src_cam_shapes = cmds.listRelatives(cam, shapes=True, type="camera", fullPath=True) or []
     if not src_cam_shapes:
@@ -217,6 +223,7 @@ def export_after_effects_ma(output_path: str, start_frame: int, end_frame: int) 
         except Exception:
             pass
 
+    null_vis_scale = min(max(0.5 * s, 0.5), 50.0)
     tmp_parents = []
     ae_nulls = []
     if mesh and cmds.objExists(mesh) and state.pins:
@@ -226,11 +233,13 @@ def export_after_effects_ma(output_path: str, start_frame: int, end_frame: int) 
             cmds.setAttr(f"{tmp}.translate", pin.local_pos[0], pin.local_pos[1], pin.local_pos[2])
 
             null_loc = cmds.spaceLocator(name=f"null_Pin{pin.pin_id}")[0]
+            cmds.setAttr(f"{null_loc}.localScale", null_vis_scale, null_vis_scale, null_vis_scale)
             tmp_parents.append((tmp, null_loc))
             ae_nulls.append(null_loc)
     elif mesh and cmds.objExists(mesh):
         # No pins placed: export mesh center as `null_TargetMesh`
         null_loc = cmds.spaceLocator(name="null_TargetMesh")[0]
+        cmds.setAttr(f"{null_loc}.localScale", null_vis_scale, null_vis_scale, null_vis_scale)
         tmp_parents.append((mesh, null_loc))
         ae_nulls.append(null_loc)
 
@@ -243,7 +252,7 @@ def export_after_effects_ma(output_path: str, start_frame: int, end_frame: int) 
             c_rot = cmds.xform(cam, query=True, worldSpace=True, rotation=True)
             fl = float(cmds.getAttr(f"{src_cam_shape}.focalLength"))
             for a, v in zip(("tx", "ty", "tz"), c_pos):
-                cmds.setKeyframe(ae_cam, attribute=a, time=f, value=v)
+                cmds.setKeyframe(ae_cam, attribute=a, time=f, value=float(v) * s)
             for a, v in zip(("rx", "ry", "rz"), c_rot):
                 cmds.setKeyframe(ae_cam, attribute=a, time=f, value=v)
             cmds.setKeyframe(ae_cam_shape, attribute="focalLength", time=f, value=fl)
@@ -252,7 +261,7 @@ def export_after_effects_ma(output_path: str, start_frame: int, end_frame: int) 
                 p = cmds.xform(src_node, query=True, worldSpace=True, translation=True)
                 r = cmds.xform(src_node, query=True, worldSpace=True, rotation=True)
                 for a, v in zip(("tx", "ty", "tz"), p):
-                    cmds.setKeyframe(null_loc, attribute=a, time=f, value=v)
+                    cmds.setKeyframe(null_loc, attribute=a, time=f, value=float(v) * s)
                 for a, v in zip(("rx", "ry", "rz"), r):
                     cmds.setKeyframe(null_loc, attribute=a, time=f, value=v)
 
@@ -277,7 +286,8 @@ def export_after_effects_ma(output_path: str, start_frame: int, end_frame: int) 
             except Exception:
                 pass
 
+    scale_tag = f", Scale x{s:g}" if abs(s - 1.0) > 1e-4 else ""
     return True, (
         f"Exported After Effects (.ma) with Camera + {len(ae_nulls)} null_* layer(s) "
-        f"(F{f0}..{f1}) -> {os.path.basename(output_path)}"
+        f"(F{f0}..{f1}{scale_tag}) -> {os.path.basename(output_path)}"
     )

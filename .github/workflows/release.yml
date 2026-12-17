@@ -20,7 +20,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           ZIP_NAME="maya_geotracker_release_${TAG}.zip"
           mkdir -p /tmp/pkg/maya_geotracker
-          cp -r maya_geotracker plug-ins drag_drop_install.py launch_in_maya.py README.md LICENSE .gitignore /tmp/pkg/maya_geotracker/
+          cp -r maya_geotracker plug-ins assets drag_drop_install.py launch_in_maya.py README.md LICENSE .gitignore /tmp/pkg/maya_geotracker/
           find /tmp/pkg/maya_geotracker -type d -name "__pycache__" -exec rm -rf {} +
           find /tmp/pkg/maya_geotracker -type f -name "*.pyc" -delete
           (cd /tmp/pkg/maya_geotracker && zip -r "${GITHUB_WORKSPACE}/${ZIP_NAME}" .)

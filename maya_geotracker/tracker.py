@@ -31,8 +31,34 @@ _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 _LK_WIN_SIZE = (25, 25)
 _LK_MAX_LEVEL = 4
 
-# Pre-analyzed CLAHE grayscale frame cache: (image_plane_base_path, frame) -> gray (np.ndarray)
-_ANALYSIS_CACHE: Dict[Tuple[str, int], np.ndarray] = {}
+# Pre-analyzed CLAHE grayscale frame cache: (image_plane_base_path, frame, max_dim) -> gray (np.ndarray)
+_ANALYSIS_CACHE: Dict[Tuple[str, int, int], np.ndarray] = {}
+
+# Mesh triangle topology cache: dag_full_path -> (num_verts, num_polys, tri_idx, tri_face_ids)
+_MESH_TOPO_CACHE: Dict[str, Tuple[int, int, np.ndarray, np.ndarray]] = {}
+
+
+def clear_mesh_cache() -> None:
+    """Clear cached mesh triangle topology arrays."""
+    _MESH_TOPO_CACHE.clear()
+
+
+def _get_cached_mesh_topology(
+    fn_mesh: om2.MFnMesh, dag_path: om2.MDagPath
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return cached (tri_idx (T, 3), tri_face_ids (T,)) for `fn_mesh`."""
+    key = dag_path.fullPathName()
+    n_verts = int(fn_mesh.numVertices)
+    n_polys = int(fn_mesh.numPolygons)
+    cached = _MESH_TOPO_CACHE.get(key)
+    if cached is not None and cached[0] == n_verts and cached[1] == n_polys:
+        return cached[2], cached[3]
+
+    tri_counts, tri_verts = fn_mesh.getTriangles()
+    tri_idx = np.asarray(tri_verts, dtype=np.int32).reshape(-1, 3)
+    tri_face_ids = np.repeat(np.arange(len(tri_counts), dtype=np.int32), np.asarray(tri_counts, dtype=np.int32))
+    _MESH_TOPO_CACHE[key] = (n_verts, n_polys, tri_idx, tri_face_ids)
+    return tri_idx, tri_face_ids
 
 
 def clear_analysis_cache() -> None:
@@ -49,7 +75,8 @@ def _get_frame_gray_and_pyramid(
 ) -> Tuple[Optional[np.ndarray], None, Optional[str]]:
     """Fetch CLAHE-enhanced grayscale frame from cache if analyzed, otherwise load on demand."""
     base_key = cmds.getAttr(f"{image_plane}.imageName") or image_plane
-    cache_key = (base_key, int(frame))
+    max_dim = int(state_mod.GeoTrackerState.instance().track_proxy_max_dim)
+    cache_key = (base_key, int(frame), max_dim)
     cached = _ANALYSIS_CACHE.get(cache_key)
     if cached is not None:
         return cached, None, None
@@ -57,7 +84,7 @@ def _get_frame_gray_and_pyramid(
     path = resolve_image_path_for_frame(image_plane, frame)
     if not path:
         return None, None, f"Missing image file for frame {frame}."
-    gray = _read_enhanced_gray(path)
+    gray = _read_enhanced_gray(path, max_dim=max_dim)
     if gray is None:
         return None, None, f"Failed to read image: {path}"
     return gray, None, None
@@ -80,6 +107,7 @@ def analyze_range(
     f0, f1 = min(int(start_frame), int(end_frame)), max(int(start_frame), int(end_frame))
     frames = list(range(f0, f1 + 1))
     base_key = cmds.getAttr(f"{img_plane}.imageName") or img_plane
+    max_dim = int(state.track_proxy_max_dim)
 
     state.tracking_active = True
     state.cancel_tracking = False
@@ -90,12 +118,12 @@ def analyze_range(
         for idx, f in enumerate(frames):
             if state.cancel_tracking:
                 return True, f"Analyze stopped ({loaded} frames cached)."
-            cache_key = (base_key, f)
+            cache_key = (base_key, f, max_dim)
             if cache_key not in _ANALYSIS_CACHE:
                 path = resolve_image_path_for_frame(img_plane, f)
                 if not path:
                     return False, f"Missing image file for frame {f}."
-                gray = _read_enhanced_gray(path)
+                gray = _read_enhanced_gray(path, max_dim=max_dim)
                 if gray is None:
                     return False, f"Failed to read image: {path}"
                 _ANALYSIS_CACHE[cache_key] = gray
@@ -167,14 +195,24 @@ def resolve_image_path_for_frame(image_plane: str, frame: int) -> Optional[str]:
     return candidate if os.path.isfile(candidate) else None
 
 
-def _read_enhanced_gray(path: str) -> Optional[np.ndarray]:
+def _read_enhanced_gray(path: str, max_dim: int = 0) -> Optional[np.ndarray]:
     gray = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
     if gray is None:
         return None
+    if max_dim and max_dim > 0:
+        h, w = gray.shape[:2]
+        cur_max = max(h, w)
+        if cur_max > max_dim:
+            sc = float(max_dim) / float(cur_max)
+            new_w = max(2, int(round(w * sc)))
+            new_h = max(2, int(round(h * sc)))
+            gray = cv2.resize(gray, (new_w, new_h), interpolation=cv2.INTER_AREA)
     return _CLAHE.apply(gray)
 
 
-def resolve_mask_path_for_frame(mask_base_path: str, frame: int) -> Optional[str]:
+def resolve_mask_path_for_frame(
+    mask_base_path: str, frame: int, strict_sequence: bool = False
+) -> Optional[str]:
     """Resolve 2D occlusion mask path for `frame` (supports numbered sequences or a static mask)."""
     if not mask_base_path:
         return None
@@ -188,6 +226,8 @@ def resolve_mask_path_for_frame(mask_base_path: str, frame: int) -> Optional[str
         candidate = os.path.join(directory, stem[:m.start()] + num_str + stem[m.end():] + ext)
         if os.path.isfile(candidate):
             return candidate
+        if strict_sequence:
+            return None
     return mask_base_path if os.path.isfile(mask_base_path) else None
 
 
@@ -197,6 +237,7 @@ def load_2d_occlusion_mask(
     img_w: int,
     img_h: int,
     invert: bool = False,
+    strict_sequence: bool = False,
 ) -> Optional[np.ndarray]:
     """Load 2D mask as uint8 (255 = occluded/ignored, 0 = valid).
 
@@ -204,7 +245,7 @@ def load_2d_occlusion_mask(
       - Standard B&W matte (white > 127 = occluded), AND
       - RGBA PNG/TGA/TIF with Alpha channel (opaque alpha > 127 = occluded).
     """
-    path = resolve_mask_path_for_frame(mask_base_path, frame)
+    path = resolve_mask_path_for_frame(mask_base_path, frame, strict_sequence=strict_sequence)
     if not path:
         return None
     raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -284,7 +325,7 @@ def _build_mesh_mask(
     erode_px: int = 8,
     excluded_faces: Optional[List[int]] = None,
 ) -> np.ndarray:
-    """Rasterize projected front-facing mesh silhouette into a binary uint8 mask (skipping excluded faces)."""
+    """Rasterize projected front-facing mesh silhouette into a binary uint8 mask (fast for heavy >20k meshes)."""
     mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
     fn_mesh = om2.MFnMesh(mesh_dag)
 
@@ -295,44 +336,89 @@ def _build_mesh_mask(
     scale = camera_utils.get_mesh_scale(mesh_transform)
     R_cv, t_cv = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
-    # Batch project all vertices in NumPy (fast!)
-    pts_np = np.array([[p.x * scale[0], p.y * scale[1], p.z * scale[2]] for p in pts], dtype=np.float64)
+    # C-speed bulk vertex extraction from MPointArray
+    pts_np = np.asarray(pts, dtype=np.float64)[:, :3] * scale
     pts_cv = (R_cv @ pts_np.T) + t_cv  # (3, N)
+
+    tri_idx, tri_face_ids = _get_cached_mesh_topology(fn_mesh, mesh_dag)
+    if len(tri_idx) == 0:
+        return np.zeros((img_h, img_w), dtype=np.uint8)
+
     z = pts_cv[2, :]
     valid = z > 1e-4
-    u = np.where(valid, K_img[0, 0] * (pts_cv[0, :] / np.where(valid, z, 1.0)) + K_img[0, 2], -1000.0)
-    v = np.where(valid, K_img[1, 1] * (pts_cv[1, :] / np.where(valid, z, 1.0)) + K_img[1, 2], -1000.0)
-
-    mask = np.zeros((img_h, img_w), dtype=np.uint8)
-    tri_counts, tri_verts = fn_mesh.getTriangles()
-    tri_idx = np.array(tri_verts, dtype=np.int32).reshape(-1, 3)
-
-    # Filter triangles whose 3 vertices are all in front of the camera
     tri_valid = valid[tri_idx[:, 0]] & valid[tri_idx[:, 1]] & valid[tri_idx[:, 2]]
 
-    # Surface Mask: exclude any triangle belonging to user-excluded polygon faces
     if excluded_faces:
-        tri_face_ids = np.repeat(np.arange(len(tri_counts), dtype=np.int32), tri_counts)
-        excl_arr = np.array(excluded_faces, dtype=np.int32)
+        excl_arr = np.asarray(excluded_faces, dtype=np.int32)
         tri_valid = tri_valid & (~np.isin(tri_face_ids, excl_arr))
 
     tri_idx = tri_idx[tri_valid]
     if len(tri_idx) == 0:
-        return mask
+        return np.zeros((img_h, img_w), dtype=np.uint8)
 
-    polys = np.stack([
-        np.stack([u[tri_idx[:, 0]], v[tri_idx[:, 0]]], axis=-1),
-        np.stack([u[tri_idx[:, 1]], v[tri_idx[:, 1]]], axis=-1),
-        np.stack([u[tri_idx[:, 2]], v[tri_idx[:, 2]]], axis=-1),
-    ], axis=1)
-    dx1 = polys[:, 1, 0] - polys[:, 0, 0]
-    dy1 = polys[:, 1, 1] - polys[:, 0, 1]
-    dx2 = polys[:, 2, 0] - polys[:, 0, 0]
-    dy2 = polys[:, 2, 1] - polys[:, 0, 1]
-    area = dx1 * dy2 - dy1 * dx2
-    polys_int = np.round(polys[np.abs(area) > 0.5]).astype(np.int32)
-    for tri in polys_int:
-        cv2.fillConvexPoly(mask, tri, 255)
+    # Vectorized 3D backface culling in camera space (~50% reduction on closed heavy meshes)
+    p0_cv = pts_cv[:, tri_idx[:, 0]].T
+    p1_cv = pts_cv[:, tri_idx[:, 1]].T
+    p2_cv = pts_cv[:, tri_idx[:, 2]].T
+    tri_cross = np.cross(p1_cv - p0_cv, p2_cv - p0_cv)
+    front_mask = np.sum(tri_cross * (-p0_cv), axis=1) > 0.0
+    if int(np.sum(front_mask)) >= max(1, int(0.15 * len(tri_idx))):
+        tri_idx = tri_idx[front_mask]
+
+    # Rasterize at half-res for large plates (much faster on >20k poly meshes)
+    m_scale = 0.5 if max(img_w, img_h) >= 1000 else 1.0
+    mw = max(1, int(round(img_w * m_scale)))
+    mh = max(1, int(round(img_h * m_scale)))
+
+    z_safe = np.where(valid, z, 1.0)
+    u = np.where(valid, (K_img[0, 0] * (pts_cv[0, :] / z_safe) + K_img[0, 2]) * m_scale, -1000.0)
+    v = np.where(valid, (K_img[1, 1] * (pts_cv[1, :] / z_safe) + K_img[1, 2]) * m_scale, -1000.0)
+
+    ux = u[tri_idx]  # (T, 3)
+    vy = v[tri_idx]  # (T, 3)
+    min_x = ux.min(axis=1)
+    max_x = ux.max(axis=1)
+    min_y = vy.min(axis=1)
+    max_y = vy.max(axis=1)
+
+    on_screen = (max_x >= 0.0) & (min_x < float(mw)) & (max_y >= 0.0) & (min_y < float(mh))
+    if not np.any(on_screen):
+        return np.zeros((img_h, img_w), dtype=np.uint8)
+
+    ux = ux[on_screen]
+    vy = vy[on_screen]
+    span = np.maximum(max_x[on_screen] - min_x[on_screen], max_y[on_screen] - min_y[on_screen])
+
+    mask_small = np.zeros((mh, mw), dtype=np.uint8)
+    tiny = span <= 3.0
+    if np.any(tiny):
+        # Fast vectorized NumPy splat for sub-3px dense mesh triangles + centroid
+        tx_t = ux[tiny]
+        ty_t = vy[tiny]
+        cx_t = tx_t.mean(axis=1, keepdims=True)
+        cy_t = ty_t.mean(axis=1, keepdims=True)
+        all_x = np.clip(np.round(np.hstack([tx_t, cx_t])).astype(np.int32).ravel(), 0, mw - 1)
+        all_y = np.clip(np.round(np.hstack([ty_t, cy_t])).astype(np.int32).ravel(), 0, mh - 1)
+        mask_small[all_y, all_x] = 255
+        mask_small = cv2.morphologyEx(mask_small, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
+
+    large = ~tiny
+    if np.any(large):
+        polys = np.stack([ux[large], vy[large]], axis=-1)
+        dx1 = polys[:, 1, 0] - polys[:, 0, 0]
+        dy1 = polys[:, 1, 1] - polys[:, 0, 1]
+        dx2 = polys[:, 2, 0] - polys[:, 0, 0]
+        dy2 = polys[:, 2, 1] - polys[:, 0, 1]
+        area = dx1 * dy2 - dy1 * dx2
+        polys_int = np.round(polys[np.abs(area) > 0.25]).astype(np.int32)
+        for tri in polys_int:
+            cv2.fillConvexPoly(mask_small, tri, 255)
+
+    mask = (
+        cv2.resize(mask_small, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+        if m_scale < 1.0
+        else mask_small
+    )
 
     if erode_px > 0:
         ksize = erode_px * 2 + 1
@@ -345,7 +431,7 @@ def _build_mesh_mask(
 
 
 def _prepare_3d_blockers(occlusion_meshes: List[str], mesh_transform: str, M_cam_world: np.ndarray):
-    """Precompute MFnMesh & ray-transform matrices for active 3D occlusion blocker meshes."""
+    """Precompute MFnMesh, BVH accel params & ray-transform matrices for active 3D occlusion blocker meshes."""
     blockers = []
     for b_name in occlusion_meshes:
         if not b_name or b_name == mesh_transform or not cmds.objExists(b_name):
@@ -353,12 +439,13 @@ def _prepare_3d_blockers(occlusion_meshes: List[str], mesh_transform: str, M_cam
         try:
             b_dag = camera_utils.get_mesh_shape_dag(b_name)
             fn_b = om2.MFnMesh(b_dag)
+            b_accel = fn_b.autoUniformGridParams()
             M_b_world = camera_utils.mmatrix_to_col_np(b_dag.inclusiveMatrix())
             M_b_inv = camera_utils.mmatrix_to_col_np(b_dag.inclusiveMatrixInverse())
             M_cam_to_b = M_b_inv @ M_cam_world
             orig_b = M_cam_to_b[:3, 3]
             orig_fp = om2.MFloatPoint(float(orig_b[0]), float(orig_b[1]), float(orig_b[2]))
-            blockers.append((fn_b, M_cam_to_b, M_b_world, orig_fp))
+            blockers.append((fn_b, b_accel, M_cam_to_b, M_b_world, orig_fp))
         except Exception:
             continue
     return blockers
@@ -406,6 +493,7 @@ def sample_feature_mesh_points(
 
         mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
         fn_mesh = om2.MFnMesh(mesh_dag)
+        mesh_accel = fn_mesh.autoUniformGridParams()
         scale = camera_utils.get_mesh_scale(mesh_transform)
 
         M_cam_world = camera_utils.get_world_matrix_col(camera_transform)
@@ -421,24 +509,24 @@ def sample_feature_mesh_points(
 
         blockers = _prepare_3d_blockers(occlusion_meshes or [], mesh_transform, M_cam_world)
 
-        fx, fy = K_img[0, 0], K_img[1, 1]
-        cx, cy = K_img[0, 2], K_img[1, 2]
+        pts_2d = corners.reshape(-1, 2).astype(np.float64)
+        rays_xy = camera_utils.undistort_pixels_to_rays(pts_2d, K_img, dist_coeffs)
+        rays_maya_cam = np.column_stack([rays_xy[:, 0], -rays_xy[:, 1], np.full(len(rays_xy), -1.0)])
+        rays_local = (M_cam_to_local[:3, :3] @ rays_maya_cam.T).T
+        norms = np.linalg.norm(rays_local, axis=1, keepdims=True)
+        valid_ray = norms[:, 0] > 1e-8
+        rays_local = np.divide(rays_local, np.where(norms > 1e-8, norms, 1.0))
 
-        for pt in corners.reshape(-1, 2):
-            u, v = float(pt[0]), float(pt[1])
-            rx_u, ry_u = camera_utils.undistort_pixel_to_ray(u, v, K_img, dist_coeffs)
-            ray_maya_cam = np.array([rx_u, -ry_u, -1.0], dtype=np.float64)
-            ray_local = M_cam_to_local[:3, :3] @ ray_maya_cam
-            norm = float(np.linalg.norm(ray_local))
-            if norm < 1e-8:
+        for i in range(len(pts_2d)):
+            if not valid_ray[i]:
                 continue
-            ray_local /= norm
-            local_dir_fv = om2.MFloatVector(
-                float(ray_local[0]), float(ray_local[1]), float(ray_local[2])
-            )
+            u, v = float(pts_2d[i, 0]), float(pts_2d[i, 1])
+            rl = rays_local[i]
+            local_dir_fv = om2.MFloatVector(float(rl[0]), float(rl[1]), float(rl[2]))
 
             hit = fn_mesh.closestIntersection(
-                local_origin_fp, local_dir_fv, om2.MSpace.kObject, 1e6, False
+                local_origin_fp, local_dir_fv, om2.MSpace.kObject, 1e6, False,
+                accelParams=mesh_accel,
             )
             if hit is None:
                 continue
@@ -453,8 +541,9 @@ def sample_feature_mesh_points(
                 hit_world = (M_mesh_world @ np.array([hit_pt.x, hit_pt.y, hit_pt.z, 1.0]))[:3]
                 target_world_dist = float(np.linalg.norm(hit_world - cam_origin_world))
                 occluded_3d = False
-                for fn_b, M_cam_to_b, M_b_world, b_orig_fp in blockers:
-                    b_dir = M_cam_to_b[:3, :3] @ ray_maya_cam
+                ray_mc = rays_maya_cam[i]
+                for fn_b, b_accel, M_cam_to_b, M_b_world, b_orig_fp in blockers:
+                    b_dir = M_cam_to_b[:3, :3] @ ray_mc
                     b_norm = float(np.linalg.norm(b_dir))
                     if b_norm < 1e-8:
                         continue
@@ -465,6 +554,7 @@ def sample_feature_mesh_points(
                         om2.MSpace.kObject,
                         1e6,
                         False,
+                        accelParams=b_accel,
                     )
                     if b_hit is not None:
                         bh_pt, bh_param, bh_face, *_ = b_hit
@@ -520,9 +610,10 @@ def sample_visible_mesh_points(
     max_points: int = 200,
     margin_px: int = 12,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Fallback sampler: visible, unoccluded, front-facing mesh vertices."""
+    """Fallback sampler: visible, unoccluded, front-facing mesh vertices (vectorized + BVH)."""
     mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
     fn_mesh = om2.MFnMesh(mesh_dag)
+    mesh_accel = fn_mesh.autoUniformGridParams()
 
     pts = fn_mesh.getPoints(om2.MSpace.kObject)
     normals = fn_mesh.getVertexNormals(False, om2.MSpace.kObject)
@@ -531,59 +622,60 @@ def sample_visible_mesh_points(
         return np.empty((0, 3), dtype=np.float64), np.empty((0, 2), dtype=np.float64)
 
     step = max(1, num_verts // (max_points * 2))
-    indices = list(range(0, num_verts, step))
+    indices = np.arange(0, num_verts, step, dtype=np.int32)
+
+    pts_sub = np.asarray(pts, dtype=np.float64)[indices, :3]
+    nrm_sub = np.asarray(normals, dtype=np.float64)[indices, :3]
 
     M_cam_world = camera_utils.get_world_matrix_col(camera_transform)
     cam_world_pos = om2.MPoint(M_cam_world[0, 3], M_cam_world[1, 3], M_cam_world[2, 3])
     mesh_inv = mesh_dag.inclusiveMatrixInverse()
     cam_local = cam_world_pos * mesh_inv
+    cam_local_np = np.array([cam_local.x, cam_local.y, cam_local.z], dtype=np.float64)
     cam_local_fp = om2.MFloatPoint(cam_local)
+
+    to_cam = cam_local_np - pts_sub
+    dists = np.linalg.norm(to_cam, axis=1)
+    valid = dists > 1e-5
+    to_cam_unit = np.divide(to_cam, np.where(valid[:, None], dists[:, None], 1.0))
+    ndotv = np.sum(to_cam_unit * nrm_sub, axis=1)
+    valid &= ndotv >= 0.25
 
     R_cv, t_cv = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
     scale = camera_utils.get_mesh_scale(mesh_transform)
+    pts_scaled = pts_sub * scale
+    p_cv = (R_cv @ pts_scaled.T) + t_cv  # (3, K)
+    z = p_cv[2, :]
+    valid &= z > 1e-4
+    z_safe = np.where(z > 1e-4, z, 1.0)
+    u_all = K_img[0, 0] * (p_cv[0, :] / z_safe) + K_img[0, 2]
+    v_all = K_img[1, 1] * (p_cv[1, :] / z_safe) + K_img[1, 2]
+    valid &= (u_all >= margin_px) & (u_all < img_w - margin_px) & (v_all >= margin_px) & (v_all < img_h - margin_px)
 
     visible_obj: List[List[float]] = []
     visible_img: List[List[float]] = []
-
-    for idx in indices:
-        p = pts[idx]
-        n = normals[idx]
-        to_cam = om2.MVector(cam_local.x - p.x, cam_local.y - p.y, cam_local.z - p.z)
-        dist = to_cam.length()
-        if dist < 1e-5:
-            continue
-        to_cam_unit = to_cam / dist
-        if to_cam_unit.x * n.x + to_cam_unit.y * n.y + to_cam_unit.z * n.z < 0.25:
-            continue
-
-        p_scaled = np.array([[p.x * scale[0]], [p.y * scale[1]], [p.z * scale[2]]], dtype=np.float64)
-        p_cv = R_cv @ p_scaled + t_cv
-        z = float(p_cv[2, 0])
-        if z <= 1e-4:
-            continue
-        u = float(K_img[0, 0] * (p_cv[0, 0] / z) + K_img[0, 2])
-        v = float(K_img[1, 1] * (p_cv[1, 0] / z) + K_img[1, 2])
-        if u < margin_px or u >= img_w - margin_px or v < margin_px or v >= img_h - margin_px:
-            continue
-
-        ray_dir = om2.MFloatVector(p.x - cam_local.x, p.y - cam_local.y, p.z - cam_local.z)
+    for k in np.where(valid)[0]:
+        dist = float(dists[k])
+        p = pts_sub[k]
+        ray_dir = om2.MFloatVector(p[0] - cam_local.x, p[1] - cam_local.y, p[2] - cam_local.z)
         ray_dir.normalize()
         hit = fn_mesh.closestIntersection(
-            cam_local_fp, ray_dir, om2.MSpace.kObject, dist * 1.05, False
+            cam_local_fp, ray_dir, om2.MSpace.kObject, dist * 1.05, False,
+            accelParams=mesh_accel,
         )
         if hit is not None:
             _hp, hit_param, hit_face, *_ = hit
             if hit_face >= 0 and hit_param < dist * 0.96:
                 continue
-
-        visible_obj.append([float(p.x * scale[0]), float(p.y * scale[1]), float(p.z * scale[2])])
-        visible_img.append([u, v])
+        ps = pts_scaled[k]
+        visible_obj.append([float(ps[0]), float(ps[1]), float(ps[2])])
+        visible_img.append([float(u_all[k]), float(v_all[k])])
         if len(visible_obj) >= max_points:
             break
 
     return (
-        np.array(visible_obj, dtype=np.float64),
-        np.array(visible_img, dtype=np.float64),
+        np.array(visible_obj, dtype=np.float64) if visible_obj else np.empty((0, 3), dtype=np.float64),
+        np.array(visible_img, dtype=np.float64) if visible_img else np.empty((0, 2), dtype=np.float64),
     )
 
 
@@ -682,7 +774,14 @@ def _solve_step_pose(
     state = state_mod.GeoTrackerState.instance()
     dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
     occ_prev = (
-        load_2d_occlusion_mask(state.mask_2d_path, frame_prev, img_w, img_h, invert=state.mask_2d_invert)
+        load_2d_occlusion_mask(
+            state.mask_2d_path,
+            frame_prev,
+            img_w,
+            img_h,
+            invert=state.mask_2d_invert,
+            strict_sequence=state.mask_2d_sequence_mode,
+        )
         if state.mask_2d_path else None
     )
 
@@ -701,8 +800,9 @@ def _solve_step_pose(
         return False, None, None, 1.0, 0, f"Frame {frame_prev}->{frame_next}: Too few unmasked features ({len(obj_pts)})."
 
     p0 = img_pts_prev.reshape(-1, 1, 2).astype(np.float32)
+    win_sz = _LK_WIN_SIZE if img_w >= 1200 else (21, 21)
     lk_params = dict(
-        winSize=_LK_WIN_SIZE,
+        winSize=win_sz,
         maxLevel=_LK_MAX_LEVEL,
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 35, 0.005),
     )
@@ -723,7 +823,12 @@ def _solve_step_pose(
 
     if state.mask_2d_path:
         occ_next = load_2d_occlusion_mask(
-            state.mask_2d_path, frame_next, img_w, img_h, invert=state.mask_2d_invert
+            state.mask_2d_path,
+            frame_next,
+            img_w,
+            img_h,
+            invert=state.mask_2d_invert,
+            strict_sequence=state.mask_2d_sequence_mode,
         )
         if occ_next is not None:
             pts_next_2d = p1.reshape(-1, 2)

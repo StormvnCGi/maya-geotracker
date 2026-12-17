@@ -33,6 +33,20 @@ def undistort_pixel_to_ray(u: float, v: float, K: np.ndarray, dist_coeffs: Optio
     return float(undist[0, 0, 0]), float(undist[0, 0, 1])
 
 
+def undistort_pixels_to_rays(
+    pts_2d: np.ndarray, K: np.ndarray, dist_coeffs: Optional[np.ndarray]
+) -> np.ndarray:
+    """Vectorized conversion of (N, 2) OpenCV image pixels to (N, 2) normalized undistorted rays."""
+    pts = np.asarray(pts_2d, dtype=np.float64).reshape(-1, 2)
+    if len(pts) == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    if dist_coeffs is None:
+        rx = (pts[:, 0] - K[0, 2]) / K[0, 0]
+        ry = (pts[:, 1] - K[1, 2]) / K[1, 1]
+        return np.column_stack([rx, ry])
+    return cv2.undistortPoints(pts.reshape(-1, 1, 2), K, dist_coeffs).reshape(-1, 2)
+
+
 def mmatrix_to_col_np(m: om2.MMatrix) -> np.ndarray:
     """Convert Maya row-major MMatrix (row-vector convention) to 4x4 column-vector NumPy matrix."""
     return np.array(m, dtype=np.float64).reshape((4, 4)).T
@@ -247,8 +261,8 @@ def apply_cv_pose(
 ) -> str:
     """Apply (R_cv, t_cv) to either mesh ('object' mode) or camera ('camera' mode), respecting locked axes."""
     if locked_axes is None:
-        from maya_geotracker.state import GeoTrackerState
-        locked_axes = GeoTrackerState.instance().locked_axes
+        import maya_geotracker.state as state_mod
+        locked_axes = state_mod.GeoTrackerState.instance().locked_axes
 
     animated_node = camera_transform if track_mode == "camera" else mesh_transform
     saved_locked = {}

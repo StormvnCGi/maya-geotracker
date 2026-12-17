@@ -9,7 +9,7 @@ import cv2
 import maya.cmds as cmds
 import maya.api.OpenMaya as om2
 
-from maya_geotracker.state import GeoTrackerState
+import maya_geotracker.state as state_mod
 from maya_geotracker import camera_utils, tracker
 
 
@@ -32,9 +32,9 @@ def _rasterize_mesh_uv_buffers(
     if len(u_arr) == 0:
         raise RuntimeError(f"Mesh '{mesh_transform}' has no UVs. Create UVs before baking texture.")
 
-    scale = camera_utils.get_mesh_scale(mesh_transform)
-    pts_np = np.array([[p.x * scale[0], p.y * scale[1], p.z * scale[2]] for p in pts], dtype=np.float32)
-    nrm_np = np.array([[n.x, n.y, n.z] for n in normals], dtype=np.float32)
+    scale = camera_utils.get_mesh_scale(mesh_transform).astype(np.float32)
+    pts_np = np.asarray(pts, dtype=np.float32)[:, :3] * scale
+    nrm_np = np.asarray(normals, dtype=np.float32)[:, :3]
     n_len = np.linalg.norm(nrm_np, axis=1, keepdims=True)
     nrm_np = np.divide(nrm_np, np.where(n_len > 1e-6, n_len, 1.0))
 
@@ -125,7 +125,7 @@ def bake_texture_from_frames(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[bool, str]:
     """Project & blend color footage from `frames` onto Target Mesh UVs and save as PNG/JPG."""
-    state = GeoTrackerState.instance()
+    state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
     cam = state.camera_transform
 
@@ -211,7 +211,12 @@ def bake_texture_from_frames(
             # v0.8: Automatically reject pixels occluded by the 2D Occlusion Mask (clean-plate baking!)
             if state.mask_2d_path:
                 occ_2d = tracker.load_2d_occlusion_mask(
-                    state.mask_2d_path, f, img_w, img_h, invert=state.mask_2d_invert
+                    state.mask_2d_path,
+                    f,
+                    img_w,
+                    img_h,
+                    invert=state.mask_2d_invert,
+                    strict_sequence=state.mask_2d_sequence_mode,
                 )
                 if occ_2d is not None:
                     u_i = np.clip(np.round(u_p).astype(np.int32), 0, img_w - 1)

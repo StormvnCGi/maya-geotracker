@@ -1,4 +1,4 @@
-"""Shared state container for Maya GeoTracker v0.5 (scene persistence, masks, axis locks, undo/redo)."""
+"""Shared state container for Maya GeoTracker v0.9 (scene persistence, masks, axis locks, FaceTrack, undo/redo)."""
 
 from dataclasses import dataclass
 import copy
@@ -49,6 +49,7 @@ class GeoTrackerState:
         self.excluded_faces: List[int] = []
         self.mask_2d_path: str = ""
         self.mask_2d_invert: bool = False
+        self.mask_2d_sequence_mode: bool = False
         self.occlusion_meshes: List[str] = []
         self.locked_axes: Dict[str, bool] = {a: False for a in AXIS_NAMES}
 
@@ -59,6 +60,13 @@ class GeoTrackerState:
 
         # v0.8.0: Per-frame tracking confidence diagnostics: frame -> (inliers, total_features)
         self.frame_confidence: Dict[int, Tuple[int, int]] = {}
+
+        # v0.9.0: 4K Proxy Resolution, AE Export Scale, Deformable BlendShape FaceTrack
+        self.track_proxy_max_dim: int = 1920
+        self.ae_export_scale: float = 1.0
+        self.blendshape_node: str = ""
+        self.blendshape_targets: List[str] = []
+        self.face_neutral_frame: int = 1
 
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
@@ -308,7 +316,7 @@ class GeoTrackerState:
 
     def to_dict(self) -> dict:
         return {
-            "version": 3,
+            "version": 4,
             "mesh_transform": self.mesh_transform,
             "camera_transform": self.camera_transform,
             "track_mode": self.track_mode,
@@ -324,11 +332,17 @@ class GeoTrackerState:
             "excluded_faces": list(self.excluded_faces),
             "mask_2d_path": self.mask_2d_path,
             "mask_2d_invert": bool(self.mask_2d_invert),
+            "mask_2d_sequence_mode": bool(self.mask_2d_sequence_mode),
             "occlusion_meshes": list(self.occlusion_meshes),
             "locked_axes": {a: bool(self.locked_axes.get(a, False)) for a in AXIS_NAMES},
             "lens_k1": float(self.lens_k1),
             "lens_k2": float(self.lens_k2),
             "track_focal_length": bool(self.track_focal_length),
+            "track_proxy_max_dim": int(self.track_proxy_max_dim),
+            "ae_export_scale": float(self.ae_export_scale),
+            "blendshape_node": self.blendshape_node,
+            "blendshape_targets": list(self.blendshape_targets),
+            "face_neutral_frame": int(self.face_neutral_frame),
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -361,6 +375,7 @@ class GeoTrackerState:
         self.excluded_faces = [int(i) for i in payload.get("excluded_faces", [])]
         self.mask_2d_path = str(payload.get("mask_2d_path", "") or "")
         self.mask_2d_invert = bool(payload.get("mask_2d_invert", False))
+        self.mask_2d_sequence_mode = bool(payload.get("mask_2d_sequence_mode", False))
         self.occlusion_meshes = [
             m for m in payload.get("occlusion_meshes", []) if m and cmds.objExists(m)
         ]
@@ -369,6 +384,13 @@ class GeoTrackerState:
         self.lens_k1 = float(payload.get("lens_k1", 0.0) or 0.0)
         self.lens_k2 = float(payload.get("lens_k2", 0.0) or 0.0)
         self.track_focal_length = bool(payload.get("track_focal_length", False))
+        self.track_proxy_max_dim = int(payload.get("track_proxy_max_dim", 1920) if payload.get("track_proxy_max_dim") is not None else 1920)
+        ae_sc = float(payload.get("ae_export_scale", 1.0) or 1.0)
+        self.ae_export_scale = ae_sc if ae_sc > 0.0 else 1.0
+        bs_node = str(payload.get("blendshape_node", "") or "")
+        self.blendshape_node = bs_node if (bs_node and cmds.objExists(bs_node)) else ""
+        self.blendshape_targets = [str(t) for t in payload.get("blendshape_targets", []) if t]
+        self.face_neutral_frame = int(payload.get("face_neutral_frame", 1) if payload.get("face_neutral_frame") is not None else 1)
 
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
@@ -394,7 +416,13 @@ class GeoTrackerState:
 
     def save_to_scene(self) -> bool:
         """Persist current pins, masks, locks, and settings into a native Maya network node."""
-        need_node = bool(self.pins or self.excluded_faces or self.mask_2d_path or self.occlusion_meshes)
+        need_node = bool(
+            self.pins
+            or self.excluded_faces
+            or self.mask_2d_path
+            or self.occlusion_meshes
+            or self.blendshape_node
+        )
         node = self._get_or_create_storage_node(create=need_node)
         if not node or not cmds.objExists(node):
             return False

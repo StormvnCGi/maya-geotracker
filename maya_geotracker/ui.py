@@ -1,7 +1,7 @@
-"""PySide6 / PySide2 Tabbed UI Window for Maya GeoTracker v0.6 (Maya 2022 - 2026)."""
+"""PySide6 / PySide2 Tabbed UI Window for Maya GeoTracker v0.9 (Maya 2022 - 2026)."""
 
 import os
-from typing import Optional
+from typing import List, Optional
 
 try:
     from PySide6 import QtCore, QtWidgets
@@ -14,7 +14,7 @@ import maya.cmds as cmds
 import maya.OpenMayaUI as omui
 import maya.api.OpenMayaUI as omui2
 
-from maya_geotracker.state import GeoTrackerState, AXIS_NAMES
+import maya_geotracker.state as state_mod
 from maya_geotracker import (
     camera_utils,
     pnp_solver,
@@ -24,11 +24,33 @@ from maya_geotracker import (
     texture_builder,
     face_align,
     exporter,
+    mask_painter,
+    face_tracker,
 )
 
 
+AXIS_NAMES = state_mod.AXIS_NAMES
 _WINDOW_INSTANCE: Optional["GeoTrackerWindow"] = None
 _CTX_INSTANCE_NAME = "geoTrackerPinContext1"
+
+TRACK_RES_OPTIONS = [
+    ("Auto 1080p (Fast 4K)", 1920),
+    ("Full Native (1:1)", 0),
+    ("720p (Ultra Fast)", 1280),
+]
+
+AE_SCALE_OPTIONS = [
+    ("1x (Native cm)", 1.0),
+    ("10x", 10.0),
+    ("50x", 50.0),
+    ("100x (Compact AE)", 100.0),
+]
+
+FACE_DAMPING_OPTIONS = [
+    ("Responsive (Fast Mouth/Blinks)", 0.25, 0.08),
+    ("Balanced (Default)", 0.50, 0.15),
+    ("Smooth (Low Jitter)", 0.85, 0.25),
+]
 
 LENS_PRESETS = [
     ("No Distortion (Standard 35-85mm)", 0.0, 0.0),
@@ -47,17 +69,19 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.8"
+    WINDOW_TITLE = "Maya GeoTracker v0.9"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(500)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
-        self.state = GeoTrackerState.instance()
+        self.state = state_mod.GeoTrackerState.instance()
         self._time_job_id: Optional[int] = None
         self._scene_job_id: Optional[int] = None
+        self._mask_painter_dlg = None
+        self._last_bs_ui_key = None
 
         self._build_ui()
         self._connect_signals()
@@ -115,11 +139,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         # === Main Tab Widget ===
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._build_track_tab(), "1. Pin & Track")
+        self.tabs.addTab(self._build_track_tab(), "1. Track")
         self.tabs.addTab(self._build_masks_tab(), "2. Masks")
-        self.tabs.addTab(self._build_optics_tab(), "3. Optics & Locks")
-        self.tabs.addTab(self._build_display_tab(), "4. Display")
-        self.tabs.addTab(self._build_texture_export_tab(), "5. Texture & Export")
+        self.tabs.addTab(self._build_optics_tab(), "3. Optics")
+        self.tabs.addTab(self._build_facetrack_tab(), "4. FaceTrack")
+        self.tabs.addTab(self._build_display_tab(), "5. Display")
+        self.tabs.addTab(self._build_texture_export_tab(), "6. Export")
         root.addWidget(self.tabs, 1)
 
         # === Persistent Progress & Status Bar ===
@@ -163,16 +188,21 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         sg.addWidget(QtWidgets.QLabel("Quick Preset:"), 2, 0)
         self.preset_combo = QtWidgets.QComboBox()
-        self.preset_combo.addItems(mesh_presets.PRESET_NAMES)
+        self._refresh_preset_combo()
         preset_btns = QtWidgets.QHBoxLayout()
-        preset_btns.setSpacing(4)
+        preset_btns.setSpacing(3)
         self.create_preset_btn = QtWidgets.QPushButton("Create")
+        self.add_custom_preset_btn = QtWidgets.QPushButton("+Custom")
+        self.add_custom_preset_btn.setToolTip(
+            "Add your own .obj/.fbx/.ma/.mb head or object mesh into assets/custom/ presets"
+        )
         self.center_geo_btn = QtWidgets.QPushButton("Center")
         self.center_geo_btn.setToolTip("Move target mesh to center of camera view (KeenTools Center Geo)")
         self.auto_align_btn = QtWidgets.QPushButton("Auto-Face")
         self.auto_align_btn.setToolTip("1-Click Auto-Align Head/Face Mask onto detected face in current frame")
         self.auto_align_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
         preset_btns.addWidget(self.create_preset_btn)
+        preset_btns.addWidget(self.add_custom_preset_btn)
         preset_btns.addWidget(self.center_geo_btn)
         preset_btns.addWidget(self.auto_align_btn)
         sg.addWidget(self.preset_combo, 2, 1)
@@ -290,6 +320,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         range_row.addWidget(self.sync_range_btn)
         tl.addLayout(range_row)
 
+        res_row = QtWidgets.QHBoxLayout()
+        res_row.setSpacing(5)
+        res_row.addWidget(QtWidgets.QLabel("Track Res:"))
+        self.track_res_combo = QtWidgets.QComboBox()
+        for label, max_dim in TRACK_RES_OPTIONS:
+            self.track_res_combo.addItem(label, max_dim)
+        self.track_res_combo.setToolTip(
+            "Proxy resolution for Optical Flow tracking (4K shots run 4x faster at Auto 1080p with identical Maya camera space)"
+        )
+        res_row.addWidget(self.track_res_combo, 1)
+        tl.addLayout(res_row)
+
         analyze_row = QtWidgets.QHBoxLayout()
         analyze_row.setSpacing(5)
         self.analyze_btn = QtWidgets.QPushButton("Pre-Cache Shot to RAM (Faster Track / Refine)")
@@ -395,21 +437,31 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         layout.addWidget(surf_grp)
 
         # --- 2. 2D Occlusion Mask ---
-        m2d_grp = QtWidgets.QGroupBox("2. 2D Occlusion Mask (Roto Matte / Alpha Sequence)")
+        m2d_grp = QtWidgets.QGroupBox("2. 2D Occlusion Mask (Paint / Roto Matte / Alpha Sequence)")
         m2l = QtWidgets.QVBoxLayout(m2d_grp)
         m2d_desc = QtWidgets.QLabel(
-            "Load a B&W image/sequence (White = ignored) OR a transparent PNG/TGA with Alpha channel "
-            "(Opaque = ignored). Check 'Invert' if your mask is white on the tracked subject."
+            "Paint an occlusion mask directly on your footage inside Maya, OR load a B&W / RGBA Alpha "
+            "image/sequence (White or Opaque = ignored). Check 'Sequence' for per-frame masks."
         )
         m2d_desc.setWordWrap(True)
         m2d_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
         m2l.addWidget(m2d_desc)
 
+        m2d_paint_row = QtWidgets.QHBoxLayout()
+        self.paint_mask2d_btn = QtWidgets.QPushButton("Paint 2D Mask Directly on Footage...")
+        self.paint_mask2d_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        self.paint_mask2d_btn.setMinimumHeight(28)
+        self.seq_mask2d_cb = QtWidgets.QCheckBox("Sequence")
+        self.seq_mask2d_cb.setToolTip("When checked, each frame looks only for its own numbered mask file (no fallback)")
+        m2d_paint_row.addWidget(self.paint_mask2d_btn, 1)
+        m2d_paint_row.addWidget(self.seq_mask2d_cb)
+        m2l.addLayout(m2d_paint_row)
+
         m2d_row = QtWidgets.QHBoxLayout()
         self.mask2d_edit = QtWidgets.QLineEdit()
         self.mask2d_edit.setReadOnly(True)
         self.mask2d_edit.setPlaceholderText("No 2D mask loaded...")
-        self.load_mask2d_btn = QtWidgets.QPushButton("Load 2D Mask...")
+        self.load_mask2d_btn = QtWidgets.QPushButton("Load File...")
         self.inv_mask2d_cb = QtWidgets.QCheckBox("Invert")
         self.clear_mask2d_btn = QtWidgets.QPushButton("Clear")
         m2d_row.addWidget(self.mask2d_edit, 1)
@@ -551,6 +603,98 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         layout.addStretch()
         return tab
 
+    def _build_facetrack_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(8)
+        layout.setContentsMargins(8, 10, 8, 10)
+
+        # --- 1. BlendShape Setup ---
+        bs_grp = QtWidgets.QGroupBox("1. BlendShape Setup (FACS / Facial Expressions)")
+        bl = QtWidgets.QVBoxLayout(bs_grp)
+        bs_desc = QtWidgets.QLabel(
+            "Track facial expressions (jaw open, smile, blinks, brows) on top of rigid head tracking. "
+            "Use your own BlendShape rig or generate 13 anatomical FACS targets in 1 click."
+        )
+        bs_desc.setWordWrap(True)
+        bs_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        bl.addWidget(bs_desc)
+
+        bs_row = QtWidgets.QHBoxLayout()
+        bs_row.addWidget(QtWidgets.QLabel("BlendShape:"))
+        self.bs_node_edit = QtWidgets.QLineEdit()
+        self.bs_node_edit.setReadOnly(True)
+        self.bs_node_edit.setPlaceholderText("None detected on Target Mesh...")
+        self.detect_bs_btn = QtWidgets.QPushButton("Detect")
+        self.auto_bs_btn = QtWidgets.QPushButton("Create Auto Face BlendShapes")
+        self.auto_bs_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        bs_row.addWidget(self.bs_node_edit, 1)
+        bs_row.addWidget(self.detect_bs_btn)
+        bl.addLayout(bs_row)
+        bl.addWidget(self.auto_bs_btn)
+        layout.addWidget(bs_grp)
+
+        # --- 2. Active Expression Targets ---
+        tgt_grp = QtWidgets.QGroupBox("2. Active Expression Targets")
+        tl = QtWidgets.QVBoxLayout(tgt_grp)
+        self.bs_targets_list = QtWidgets.QListWidget()
+        self.bs_targets_list.setMaximumHeight(145)
+        tl.addWidget(self.bs_targets_list)
+
+        tgt_btns = QtWidgets.QHBoxLayout()
+        self.bs_all_btn = QtWidgets.QPushButton("Select All")
+        self.bs_none_btn = QtWidgets.QPushButton("Select None")
+        self.bs_count_lbl = QtWidgets.QLabel("0 active")
+        self.bs_count_lbl.setStyleSheet("color: #7fd4ff; font-weight: bold;")
+        tgt_btns.addWidget(self.bs_all_btn)
+        tgt_btns.addWidget(self.bs_none_btn)
+        tgt_btns.addStretch()
+        tgt_btns.addWidget(self.bs_count_lbl)
+        tl.addLayout(tgt_btns)
+        layout.addWidget(tgt_grp)
+
+        # --- 3. Track & Smooth Expressions ---
+        run_grp = QtWidgets.QGroupBox("3. Track & Smooth Facial Expressions")
+        rl = QtWidgets.QVBoxLayout(run_grp)
+
+        opt_row = QtWidgets.QHBoxLayout()
+        opt_row.addWidget(QtWidgets.QLabel("Neutral Frame:"))
+        self.face_neutral_spin = QtWidgets.QSpinBox()
+        self.face_neutral_spin.setRange(-100000, 100000)
+        self.face_neutral_spin.setValue(self.state.face_neutral_frame)
+        self.set_neutral_btn = QtWidgets.QPushButton("Current")
+        opt_row.addWidget(self.face_neutral_spin)
+        opt_row.addWidget(self.set_neutral_btn)
+        opt_row.addWidget(QtWidgets.QLabel("Damping:"))
+        self.face_damping_combo = QtWidgets.QComboBox()
+        for label, _sm, _nu in FACE_DAMPING_OPTIONS:
+            self.face_damping_combo.addItem(label)
+        self.face_damping_combo.setCurrentIndex(1)
+        opt_row.addWidget(self.face_damping_combo, 1)
+        rl.addLayout(opt_row)
+
+        track_expr_row = QtWidgets.QHBoxLayout()
+        self.track_expr_btn = QtWidgets.QPushButton("Track Expressions (Start..End)")
+        self.track_expr_btn.setStyleSheet("background-color: #1f7a6e; color: white; font-weight: bold;")
+        self.track_expr_btn.setMinimumHeight(28)
+        self.track_both_btn = QtWidgets.QPushButton("Track Rigid + Expressions")
+        self.track_both_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
+        self.track_both_btn.setMinimumHeight(28)
+        track_expr_row.addWidget(self.track_expr_btn)
+        track_expr_row.addWidget(self.track_both_btn)
+        rl.addLayout(track_expr_row)
+
+        post_row = QtWidgets.QHBoxLayout()
+        self.smooth_expr_btn = QtWidgets.QPushButton("Smooth Expressions")
+        self.reset_expr_btn = QtWidgets.QPushButton("Reset Expressions to 0")
+        post_row.addWidget(self.smooth_expr_btn)
+        post_row.addWidget(self.reset_expr_btn)
+        rl.addLayout(post_row)
+        layout.addWidget(run_grp)
+
+        layout.addStretch()
+        return tab
+
     def _build_display_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
@@ -660,6 +804,17 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         exp_grid.addWidget(self.exp_fbx_btn, 0, 1)
         exp_grid.addWidget(self.exp_chan_btn, 1, 0)
         exp_grid.addWidget(self.exp_ae_btn, 1, 1)
+
+        ae_scale_row = QtWidgets.QHBoxLayout()
+        ae_scale_row.addWidget(QtWidgets.QLabel("AE World Scale:"))
+        self.ae_scale_combo = QtWidgets.QComboBox()
+        for label, sc_val in AE_SCALE_OPTIONS:
+            self.ae_scale_combo.addItem(label, sc_val)
+        self.ae_scale_combo.setToolTip(
+            "Scale Camera & null_* world coordinates for After Effects (e.g. 50x / 100x makes Maya cm scenes compact for AE Particles/DOF)"
+        )
+        ae_scale_row.addWidget(self.ae_scale_combo, 1)
+        exp_grid.addLayout(ae_scale_row, 2, 0, 1, 2)
         el.addLayout(exp_grid)
         layout.addWidget(exp_grp)
 
@@ -697,6 +852,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         self.pick_mesh_btn.clicked.connect(self._on_pick_mesh)
         self.create_preset_btn.clicked.connect(self._on_create_preset)
+        self.add_custom_preset_btn.clicked.connect(self._on_add_custom_preset)
         self.center_geo_btn.clicked.connect(self._on_center_geo)
         self.auto_align_btn.clicked.connect(self._on_auto_align_face)
         self.active_cam_btn.clicked.connect(self._on_pick_active_cam)
@@ -729,6 +885,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.excl_faces_btn.clicked.connect(self._on_exclude_selected_faces)
         self.sel_excl_btn.clicked.connect(self._on_select_excluded_faces)
         self.clear_excl_btn.clicked.connect(self._on_clear_excluded_faces)
+        self.paint_mask2d_btn.clicked.connect(self._on_paint_mask_2d)
+        self.seq_mask2d_cb.toggled.connect(self._on_seq_mask_2d_toggled)
         self.load_mask2d_btn.clicked.connect(self._on_load_mask_2d)
         self.inv_mask2d_cb.toggled.connect(self._on_invert_mask_2d)
         self.clear_mask2d_btn.clicked.connect(self._on_clear_mask_2d)
@@ -736,6 +894,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.clear_occ3d_btn.clicked.connect(self._on_clear_occ_3d)
 
         self.sync_range_btn.clicked.connect(self._sync_timeline_range)
+        self.track_res_combo.currentIndexChanged.connect(self._on_track_res_changed)
         self.track_zoom_cb.toggled.connect(self._on_track_zoom_toggled)
         self.lens_preset_combo.currentIndexChanged.connect(self._on_lens_preset_changed)
         self.k1_spin.valueChanged.connect(self._on_lens_changed)
@@ -744,6 +903,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.reset_lens_btn.clicked.connect(self._on_reset_lens)
         self.analyze_btn.clicked.connect(self._on_analyze_shot)
         self.clear_cache_btn.clicked.connect(self._on_clear_cache)
+
+        self.detect_bs_btn.clicked.connect(self._on_detect_blendshapes)
+        self.auto_bs_btn.clicked.connect(self._on_create_auto_blendshapes)
+        self.bs_targets_list.itemChanged.connect(self._on_bs_target_item_changed)
+        self.bs_all_btn.clicked.connect(lambda: self._set_all_bs_targets(True))
+        self.bs_none_btn.clicked.connect(lambda: self._set_all_bs_targets(False))
+        self.face_neutral_spin.valueChanged.connect(self._on_face_neutral_changed)
+        self.set_neutral_btn.clicked.connect(self._on_set_neutral_current)
+        self.track_expr_btn.clicked.connect(self._on_track_expressions)
+        self.track_both_btn.clicked.connect(self._on_track_rigid_and_expressions)
+        self.smooth_expr_btn.clicked.connect(self._on_smooth_expressions)
+        self.reset_expr_btn.clicked.connect(self._on_reset_expressions)
 
         self.track_back_btn.clicked.connect(self._on_track_backward)
         self.step_back_btn.clicked.connect(lambda: self._on_track_step(-1))
@@ -759,6 +930,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.exp_fbx_btn.clicked.connect(self._on_export_fbx)
         self.exp_chan_btn.clicked.connect(self._on_export_nuke_chan)
         self.exp_ae_btn.clicked.connect(self._on_export_after_effects)
+        self.ae_scale_combo.currentIndexChanged.connect(self._on_ae_scale_changed)
         self.loc_live_btn.clicked.connect(lambda: self._on_create_pin_locators(False))
         self.loc_bake_btn.clicked.connect(lambda: self._on_create_pin_locators(True))
 
@@ -834,6 +1006,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self._populate_cameras()
         self._sync_timeline_range()
+        self._last_bs_ui_key = None
         self._refresh_ui()
 
     def _on_time_changed(self):
@@ -886,6 +1059,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             shapes = cmds.listRelatives(node, shapes=True, type="mesh") or []
             if shapes:
                 self.state.mesh_transform = node
+                self._sync_blendshape_from_mesh(node)
                 self.state.save_to_scene()
                 self.state.last_status = f"Target Mesh set to: {node}"
                 self.state.notify()
@@ -913,6 +1087,32 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self._update_gate_indicator()
             self._refresh_viewport()
 
+    def _refresh_preset_combo(self, select_label: str = ""):
+        cur = select_label or (self.preset_combo.currentText() if self.preset_combo.count() else "")
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItems(mesh_presets.get_preset_names())
+        if cur:
+            idx = self.preset_combo.findText(cur)
+            if idx >= 0:
+                self.preset_combo.setCurrentIndex(idx)
+        self.preset_combo.blockSignals(False)
+
+    def _on_add_custom_preset(self):
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Add Custom 3D Mesh Preset",
+            "",
+            "3D Meshes (*.obj *.fbx *.ma *.mb);;All Files (*.*)",
+        )
+        if not file_path:
+            return
+        ok, label, msg = mesh_presets.add_custom_preset_file(file_path)
+        if ok:
+            self._refresh_preset_combo(select_label=label)
+        self.state.last_status = msg
+        self.state.notify()
+
     def _on_create_preset(self):
         preset_name = self.preset_combo.currentText()
         cam = self.state.camera_transform
@@ -926,6 +1126,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         mesh = mesh_presets.create_preset_mesh(preset_name, camera_transform=cam)
         self.state.clear_all_pins()
         self.state.mesh_transform = mesh
+        self.state.blendshape_node = ""
+        self.state.blendshape_targets = []
         self._on_display_changed()
         self.state.last_status = f"Created preset '{preset_name}' -> {mesh} in front of {cam}."
         self.state.notify()
@@ -1039,11 +1241,22 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         )
         if not out_path:
             return
+        scale_val = float(self.ae_scale_combo.currentData() or self.state.ae_export_scale or 1.0)
         _ok, msg = exporter.export_after_effects_ma(
-            out_path, self.start_frame_spin.value(), self.end_frame_spin.value()
+            out_path,
+            self.start_frame_spin.value(),
+            self.end_frame_spin.value(),
+            world_scale=scale_val,
         )
         self.state.last_status = msg
         self.state.notify()
+
+    def _on_ae_scale_changed(self, idx: int):
+        val = float(self.ae_scale_combo.itemData(idx) or 1.0)
+        self.state.ae_export_scale = val
+        self.state.save_to_scene()
+        self.state.last_status = f"After Effects World Scale set to x{val:g}."
+        self.status_label.setText(self.state.last_status)
 
     def _on_create_pin_locators(self, bake_world: bool):
         _ok, msg = exporter.create_locators_from_pins(
@@ -1303,6 +1516,21 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = "Cleared Surface Mask (all faces active)."
         self.state.notify()
 
+    def _on_paint_mask_2d(self):
+        if self._mask_painter_dlg is not None:
+            try:
+                self._mask_painter_dlg.close()
+                self._mask_painter_dlg.deleteLater()
+            except Exception:
+                pass
+        self._mask_painter_dlg = mask_painter.show_mask_painter(parent=self)
+
+    def _on_seq_mask_2d_toggled(self, checked: bool):
+        self.state.mask_2d_sequence_mode = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "2D Mask Sequence Mode: " + ("ON (per-frame)" if checked else "OFF (static fallback)")
+        self.status_label.setText(self.state.last_status)
+
     def _on_load_mask_2d(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
@@ -1312,9 +1540,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         )
         if not file_path:
             return
+        is_seq, _f0, _f1 = camera_utils.detect_image_sequence_range(file_path)
         self.state.mask_2d_path = file_path
+        self.state.mask_2d_sequence_mode = bool(is_seq)
         self.state.save_to_scene()
-        self.state.last_status = f"Loaded 2D Mask: {os.path.basename(file_path)}"
+        seq_note = " (Sequence)" if is_seq else ""
+        self.state.last_status = f"Loaded 2D Mask{seq_note}: {os.path.basename(file_path)}"
         self.state.notify()
 
     def _on_invert_mask_2d(self, checked: bool):
@@ -1323,6 +1554,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def _on_clear_mask_2d(self):
         self.state.mask_2d_path = ""
+        self.state.mask_2d_sequence_mode = False
         self.state.save_to_scene()
         self.state.last_status = "Cleared 2D Occlusion Mask."
         self.state.notify()
@@ -1348,6 +1580,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.occlusion_meshes = []
         self.state.save_to_scene()
         self.state.last_status = "Cleared 3D Occlusion Blockers."
+        self.state.notify()
+
+    def _on_track_res_changed(self, idx: int):
+        max_dim = int(self.track_res_combo.itemData(idx) or 0)
+        self.state.track_proxy_max_dim = max_dim
+        tracker.clear_analysis_cache()
+        self.state.save_to_scene()
+        self.state.last_status = f"Track Resolution set to: {self.track_res_combo.itemText(idx)}."
         self.state.notify()
 
     def _on_track_zoom_toggled(self, checked: bool):
@@ -1500,6 +1740,189 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     # Refresh & Window Lifecycle
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Deformable BlendShape FaceTrack Handlers (v0.9)
+    # ------------------------------------------------------------------
+
+    def _sync_blendshape_from_mesh(self, mesh_transform: str) -> None:
+        nodes = face_tracker.find_blendshape_nodes(mesh_transform)
+        if nodes:
+            bs = nodes[0]
+            targets = face_tracker.get_blendshape_targets(bs)
+            self.state.blendshape_node = bs
+            if not self.state.blendshape_targets:
+                self.state.blendshape_targets = list(targets)
+        else:
+            self.state.blendshape_node = ""
+            self.state.blendshape_targets = []
+
+    def _on_detect_blendshapes(self):
+        mesh = self.state.mesh_transform
+        if not mesh or not cmds.objExists(mesh):
+            self.state.last_status = "Select a Target Mesh first."
+            self.state.notify()
+            return
+        nodes = face_tracker.find_blendshape_nodes(mesh)
+        if not nodes:
+            self.state.blendshape_node = ""
+            self.state.blendshape_targets = []
+            self.state.last_status = f"No BlendShape deformer found on '{mesh}'. Click 'Create Auto Face BlendShapes'."
+        else:
+            bs = nodes[0]
+            targets = face_tracker.get_blendshape_targets(bs)
+            self.state.blendshape_node = bs
+            self.state.blendshape_targets = list(targets)
+            self.state.save_to_scene()
+            self.state.last_status = f"Detected BlendShape '{bs}' ({len(targets)} targets)."
+        self._last_bs_ui_key = None
+        self.state.notify()
+
+    def _on_create_auto_blendshapes(self):
+        ok, msg, _targets = face_tracker.create_auto_face_blendshapes(self.state.mesh_transform)
+        self._last_bs_ui_key = None
+        self.state.last_status = msg
+        self.state.notify()
+        if ok:
+            self._refresh_viewport()
+
+    def _selected_bs_targets(self) -> List[str]:
+        selected = []
+        for i in range(self.bs_targets_list.count()):
+            item = self.bs_targets_list.item(i)
+            if item.checkState() == QtCore.Qt.Checked:
+                selected.append(item.text())
+        return selected
+
+    def _on_bs_target_item_changed(self, _item):
+        self.state.blendshape_targets = self._selected_bs_targets()
+        self.state.save_to_scene()
+        self.bs_count_lbl.setText(f"{len(self.state.blendshape_targets)} active")
+
+    def _set_all_bs_targets(self, checked: bool):
+        st = QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked
+        self.bs_targets_list.blockSignals(True)
+        for i in range(self.bs_targets_list.count()):
+            self.bs_targets_list.item(i).setCheckState(st)
+        self.bs_targets_list.blockSignals(False)
+        self.state.blendshape_targets = self._selected_bs_targets()
+        self.state.save_to_scene()
+        self.bs_count_lbl.setText(f"{len(self.state.blendshape_targets)} active")
+
+    def _on_face_neutral_changed(self, val: int):
+        self.state.face_neutral_frame = int(val)
+        self.state.save_to_scene()
+
+    def _on_set_neutral_current(self):
+        cur_f = self.state.current_frame()
+        self.face_neutral_spin.setValue(cur_f)
+        self.state.face_neutral_frame = cur_f
+        self.state.save_to_scene()
+        self.state.last_status = f"Set FaceTrack Neutral Reference Frame to F{cur_f}."
+        self.state.notify()
+
+    def _on_track_expressions(self):
+        self._run_face_tracking(include_rigid=False)
+
+    def _on_track_rigid_and_expressions(self):
+        self._run_face_tracking(include_rigid=True)
+
+    def _run_face_tracking(self, include_rigid: bool):
+        start_f = self.start_frame_spin.value()
+        end_f = self.end_frame_spin.value()
+        if end_f == start_f:
+            self.state.last_status = "Set a multi-frame Start/End range first."
+            self.state.notify()
+            return
+
+        idx = self.face_damping_combo.currentIndex()
+        _lbl, sm_w, nu_w = FACE_DAMPING_OPTIONS[idx] if 0 <= idx < len(FACE_DAMPING_OPTIONS) else FACE_DAMPING_OPTIONS[1]
+        targets = self._selected_bs_targets() or list(self.state.blendshape_targets)
+
+        self.track_progress.setVisible(True)
+        self.track_progress.setValue(0)
+        self.stop_track_btn.setEnabled(True)
+
+        def on_progress(step_idx: int, total: int, msg: str):
+            pct = int(round(100.0 * step_idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        if include_rigid:
+            ok_r, msg_r = tracker.track_range(start_f, end_f, progress_cb=on_progress)
+            if not ok_r or self.state.cancel_tracking:
+                self.stop_track_btn.setEnabled(False)
+                self.track_progress.setVisible(False)
+                self.state.last_status = msg_r
+                self.state.notify()
+                return
+
+        self.track_progress.setVisible(True)
+        self.stop_track_btn.setEnabled(True)
+        _ok, msg = face_tracker.track_blendshapes_range(
+            start_f,
+            end_f,
+            target_names=targets,
+            smoothness=sm_w,
+            neutral_reg=nu_w,
+            progress_cb=on_progress,
+        )
+        self.stop_track_btn.setEnabled(False)
+        self.track_progress.setVisible(False)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_smooth_expressions(self):
+        targets = self._selected_bs_targets() or list(self.state.blendshape_targets)
+        _ok, msg = face_tracker.smooth_blendshapes(
+            self.state.blendshape_node,
+            targets,
+            self.start_frame_spin.value(),
+            self.end_frame_spin.value(),
+            window=self.smooth_win_spin.value(),
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_reset_expressions(self):
+        targets = self._selected_bs_targets() or list(self.state.blendshape_targets)
+        _ok, msg = face_tracker.reset_blendshapes(self.state.blendshape_node, targets, delete_keys=True)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _refresh_blendshape_ui(self):
+        bs = self.state.blendshape_node
+        if bs and not cmds.objExists(bs):
+            bs = ""
+            self.state.blendshape_node = ""
+        if not bs and self.state.mesh_transform and cmds.objExists(self.state.mesh_transform):
+            found = face_tracker.find_blendshape_nodes(self.state.mesh_transform)
+            if found:
+                bs = found[0]
+                self.state.blendshape_node = bs
+
+        self.bs_node_edit.setText(bs)
+        all_targets = face_tracker.get_blendshape_targets(bs) if bs else []
+        active_set = set(self.state.blendshape_targets) if self.state.blendshape_targets else set(all_targets)
+        ui_key = (bs, tuple(all_targets), tuple(sorted(active_set)))
+        if ui_key != self._last_bs_ui_key:
+            self._last_bs_ui_key = ui_key
+            self.bs_targets_list.blockSignals(True)
+            self.bs_targets_list.clear()
+            for t in all_targets:
+                item = QtWidgets.QListWidgetItem(t)
+                item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+                item.setCheckState(QtCore.Qt.Checked if t in active_set else QtCore.Qt.Unchecked)
+                self.bs_targets_list.addItem(item)
+            self.bs_targets_list.blockSignals(False)
+        self.bs_count_lbl.setText(f"{len([t for t in all_targets if t in active_set])} active")
+        self.face_neutral_spin.blockSignals(True)
+        self.face_neutral_spin.setValue(int(self.state.face_neutral_frame))
+        self.face_neutral_spin.blockSignals(False)
+
     def _refresh_viewport(self):
         try:
             omui2.M3dView.active3dView().refresh(False, True)
@@ -1530,7 +1953,24 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.inv_mask2d_cb.blockSignals(True)
         self.inv_mask2d_cb.setChecked(self.state.mask_2d_invert)
         self.inv_mask2d_cb.blockSignals(False)
+        self.seq_mask2d_cb.blockSignals(True)
+        self.seq_mask2d_cb.setChecked(self.state.mask_2d_sequence_mode)
+        self.seq_mask2d_cb.blockSignals(False)
         self.occ3d_edit.setText(", ".join(self.state.occlusion_meshes))
+
+        self.track_res_combo.blockSignals(True)
+        res_idx = self.track_res_combo.findData(int(self.state.track_proxy_max_dim))
+        if res_idx >= 0:
+            self.track_res_combo.setCurrentIndex(res_idx)
+        self.track_res_combo.blockSignals(False)
+
+        self.ae_scale_combo.blockSignals(True)
+        ae_idx = self.ae_scale_combo.findData(float(self.state.ae_export_scale))
+        if ae_idx >= 0:
+            self.ae_scale_combo.setCurrentIndex(ae_idx)
+        self.ae_scale_combo.blockSignals(False)
+
+        self._refresh_blendshape_ui()
 
         self.track_zoom_cb.blockSignals(True)
         self.track_zoom_cb.setChecked(self.state.track_focal_length)
@@ -1647,6 +2087,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
                 except Exception:
                     pass
                 setattr(self, job_attr, None)
+        if self._mask_painter_dlg is not None:
+            try:
+                self._mask_painter_dlg.close()
+                self._mask_painter_dlg.deleteLater()
+            except Exception:
+                pass
+            self._mask_painter_dlg = None
         if self.state.tool_active:
             try:
                 cmds.setToolTo("selectSuperContext")
