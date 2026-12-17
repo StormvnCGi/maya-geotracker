@@ -342,7 +342,10 @@ class GeoTrackerPinContext(omui2.MPxContext):
                     return
 
                 state.push_undo()
-                self._snapshot_riding_pins_to_frame(K, height)
+                cur_f = state.current_frame()
+                if state.get_target(hit_pin_id, cur_f) is None:
+                    rx, ry = camera_utils.vp_to_ray(vp_x, vp_y, K, height)
+                    state.set_target(hit_pin_id, rx, ry, cur_f)
                 self._dragging_pin_id = hit_pin_id
                 state.active_pin_id = hit_pin_id
                 state.notify()
@@ -357,7 +360,6 @@ class GeoTrackerPinContext(omui2.MPxContext):
                 return
 
             state.push_undo()
-            self._snapshot_riding_pins_to_frame(K, height)
             ray_x, ray_y = camera_utils.vp_to_ray(vp_x, vp_y, K, height)
             pin = state.add_pin(local_pos, ray_x, ray_y, record_undo=False)
             self._dragging_pin_id = pin.pin_id
@@ -442,7 +444,7 @@ class GeoTrackerPinContextCmd(omui2.MPxContextCommand):
 # ---------------------------------------------------------------------------
 
 def initializePlugin(plugin_obj):
-    plugin = om2.MFnPlugin(plugin_obj, "MayaGeoTracker", "0.9.2", "Any")
+    plugin = om2.MFnPlugin(plugin_obj, "MayaGeoTracker", "0.9.3", "Any")
 
     plugin.registerNode(
         OVERLAY_NODE_NAME,

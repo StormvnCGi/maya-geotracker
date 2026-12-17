@@ -76,7 +76,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.9.2"
+    WINDOW_TITLE = "Maya GeoTracker v0.9.3"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -637,6 +637,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         rs_opt_row.addWidget(self.reshape_status_lbl)
         rsl.addLayout(rs_opt_row)
 
+        self.fit_expr_reshape_cb = QtWidgets.QCheckBox("Fit Expressions (Open Mouth / Smile / Blink)")
+        self.fit_expr_reshape_cb.setChecked(getattr(self.state, "reshape_fit_expressions", True))
+        self.fit_expr_reshape_cb.setToolTip(
+            "Jointly fit static facial anatomy (30 PCA modes) AND facial expressions (jawOpen, smiles, blinks) "
+            "so Auto-Reshape & Pin Reshape match laughing, open-mouth, or squinting faces accurately."
+        )
+        rsl.addWidget(self.fit_expr_reshape_cb)
+
         rs_rig_row = QtWidgets.QHBoxLayout()
         rs_rig_row.addWidget(QtWidgets.QLabel("Rigidity:"))
         self.reshape_rigidity_combo = QtWidgets.QComboBox()
@@ -969,6 +977,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.auto_reshape_cur_btn.clicked.connect(self._on_auto_reshape_current)
         self.auto_reshape_multi_btn.clicked.connect(self._on_auto_reshape_multi)
         self.live_reshape_cb.toggled.connect(self._on_live_reshape_toggled)
+        self.fit_expr_reshape_cb.toggled.connect(self._on_fit_expr_reshape_toggled)
         self.reshape_rigidity_combo.currentIndexChanged.connect(self._on_reshape_rigidity_changed)
         self.reshape_face_btn.clicked.connect(self._on_reshape_face)
         self.reset_shape_btn.clicked.connect(self._on_reset_face_shape)
@@ -1820,7 +1829,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             frames=[self.state.current_frame()],
             rigidity=rig,
             keyframe=self.state.auto_keyframe,
+            fit_expressions=getattr(self.state, "reshape_fit_expressions", True),
         )
+        self._last_bs_ui_key = None
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
@@ -1854,10 +1865,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
                 frames=sample_frames,
                 rigidity=rig,
                 keyframe=self.state.auto_keyframe,
+                fit_expressions=getattr(self.state, "reshape_fit_expressions", True),
                 progress_cb=on_prog,
             )
         finally:
             self.track_progress.setVisible(False)
+        self._last_bs_ui_key = None
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
@@ -1868,6 +1881,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = "Live Reshape on Pin Drag " + ("ENABLED." if checked else "disabled.")
         self.status_label.setText(self.state.last_status)
 
+    def _on_fit_expr_reshape_toggled(self, checked: bool):
+        self.state.reshape_fit_expressions = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Fit Expressions during Reshape " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
+
     def _on_reshape_rigidity_changed(self, idx: int):
         rig = float(self.reshape_rigidity_combo.itemData(idx) or 3.5)
         self.state.reshape_rigidity = rig
@@ -1876,8 +1895,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     def _on_reshape_face(self):
         rig = float(self.reshape_rigidity_combo.currentData() or self.state.reshape_rigidity or 3.5)
         _ok, _err, msg = face_reshape.solve_reshape_from_pins(
-            multi_frame=True, rigidity=rig, keyframe=self.state.auto_keyframe
+            multi_frame=True,
+            rigidity=rig,
+            keyframe=self.state.auto_keyframe,
+            fit_expressions=getattr(self.state, "reshape_fit_expressions", True),
         )
+        self._last_bs_ui_key = None
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
@@ -2083,6 +2106,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.reshape_face_btn.setEnabled(can_rs)
         self.reset_shape_btn.setEnabled(can_rs)
         self.live_reshape_cb.setEnabled(can_rs)
+        self.fit_expr_reshape_cb.setEnabled(can_rs)
+        self.fit_expr_reshape_cb.blockSignals(True)
+        self.fit_expr_reshape_cb.setChecked(bool(getattr(self.state, "reshape_fit_expressions", True)))
+        self.fit_expr_reshape_cb.blockSignals(False)
         if not can_rs:
             self.reshape_status_lbl.setText("N/A (Use VFX Head/Mask)")
         elif self.state.identity_coeffs:

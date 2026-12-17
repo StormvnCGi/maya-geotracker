@@ -19,6 +19,7 @@ from maya_geotracker import camera_utils, mesh_presets, tracker
 
 # Cached raw archive: (neutral_verts (N_full, 3) float64, deltas (K, N_full, 3) float64, lm68_vert_ids (68,))
 _IDENTITY_ARCHIVE_CACHE: Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]] = None
+_FACS_ARCHIVE_CACHE: Optional[Tuple[List[str], np.ndarray]] = None
 _PFLD_NET_CACHE = None
 
 # Official WFLW 98-point -> Multi-PIE / iBUG 68-point mapping
@@ -123,6 +124,116 @@ def load_identity_basis(mesh_transform: str) -> Tuple[np.ndarray, np.ndarray]:
     return neutral_full.copy(), deltas_full.copy()
 
 
+def _get_facs_archive() -> Optional[Tuple[List[str], np.ndarray]]:
+    global _FACS_ARCHIVE_CACHE
+    if _FACS_ARCHIVE_CACHE is not None:
+        return _FACS_ARCHIVE_CACHE
+    npz_path = mesh_presets.ICT_FACS_NPZ
+    if not os.path.isfile(npz_path):
+        return None
+    try:
+        with np.load(npz_path, allow_pickle=False) as data:
+            t_names = [str(n) for n in data["target_names"].tolist()]
+            deltas = np.asarray(data["deltas"], dtype=np.float64)
+        _FACS_ARCHIVE_CACHE = (t_names, deltas)
+        return _FACS_ARCHIVE_CACHE
+    except Exception:
+        return None
+
+
+def load_expression_basis(mesh_transform: str) -> Optional[Tuple[List[str], np.ndarray]]:
+    """Return (target_names, exp_deltas (E, N, 3)) matching `mesh_transform`'s vertex layout."""
+    arch = _get_facs_archive()
+    if arch is None:
+        return None
+    t_names, deltas_full = arch
+    n_v = _get_mesh_vertex_count(mesh_transform)
+
+    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
+        try:
+            raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
+            vmap = json.loads(raw)
+            if isinstance(vmap, list) and len(vmap) == n_v and max(vmap) < deltas_full.shape[1]:
+                return list(t_names), deltas_full[:, vmap, :].copy()
+        except Exception:
+            return None
+
+    if n_v == deltas_full.shape[1]:
+        return list(t_names), deltas_full.copy()
+    return None
+
+
+def _ensure_blendshape_node(mesh_transform: str) -> Optional[str]:
+    """Return active BlendShape node on `mesh_transform` or attach the 17 FACS targets."""
+    from maya_geotracker import face_tracker
+
+    state = state_mod.GeoTrackerState.instance()
+    existing = face_tracker.find_blendshape_nodes(mesh_transform)
+    if existing:
+        bs = existing[0]
+        state.blendshape_node = bs
+        if not state.blendshape_targets:
+            state.blendshape_targets = face_tracker.get_blendshape_targets(bs)
+        return bs
+
+    ok, _msg, tgts = face_tracker.create_auto_face_blendshapes(mesh_transform)
+    if ok and state.blendshape_node and cmds.objExists(state.blendshape_node):
+        state.blendshape_targets = list(tgts)
+        return state.blendshape_node
+    return None
+
+
+def _read_frame_expression_weights(bs_node: Optional[str], target_names: List[str], frame: int) -> np.ndarray:
+    w = np.zeros(len(target_names), dtype=np.float64)
+    if not bs_node or not cmds.objExists(bs_node):
+        return w
+    for i, t_name in enumerate(target_names):
+        plug = f"{bs_node}.{t_name}"
+        if cmds.objExists(plug):
+            try:
+                w[i] = float(np.clip(cmds.getAttr(plug, time=frame), 0.0, 1.0))
+            except Exception:
+                pass
+    return w
+
+
+def _apply_frame_expression_weights(
+    bs_node: Optional[str],
+    target_names: List[str],
+    weights: np.ndarray,
+    frame: int,
+    keyframe: bool,
+) -> None:
+    if not bs_node or not cmds.objExists(bs_node):
+        return
+    for i, t_name in enumerate(target_names):
+        plug = f"{bs_node}.{t_name}"
+        if not cmds.objExists(plug):
+            continue
+        try:
+            if not cmds.getAttr(plug, lock=True):
+                val = float(np.clip(weights[i], 0.0, 1.0))
+                cmds.setAttr(plug, val)
+                if keyframe:
+                    cmds.setKeyframe(bs_node, attribute=t_name, time=frame, value=val)
+        except Exception:
+            pass
+
+
+def _format_top_expressions(
+    target_names: List[str], weights: np.ndarray, threshold: float = 0.08, max_items: int = 3
+) -> str:
+    pairs = [
+        (float(weights[i]), target_names[i])
+        for i in range(min(len(target_names), len(weights)))
+        if float(weights[i]) >= threshold
+    ]
+    pairs.sort(key=lambda item: item[0], reverse=True)
+    if not pairs:
+        return ""
+    return ", ".join(f"{name}={val:.2f}" for val, name in pairs[:max_items])
+
+
 def _closest_point_barycentric_on_triangle(
     pt: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
 ) -> Tuple[float, Tuple[float, float, float]]:
@@ -181,8 +292,7 @@ def bind_pins_to_surface(mesh_transform: str, pins: List["state_mod.Pin"]) -> No
     if not unbound:
         return
 
-    shape = _find_editable_mesh_shape(mesh_transform)
-    dag = camera_utils.get_dag_path(shape)
+    dag = camera_utils.get_mesh_shape_dag(mesh_transform)
     fn_mesh = om2.MFnMesh(dag)
     verts_np = np.asarray(fn_mesh.getPoints(om2.MSpace.kObject), dtype=np.float64)[:, :3]
 
@@ -209,6 +319,30 @@ def bind_pins_to_surface(mesh_transform: str, pins: List["state_mod.Pin"]) -> No
 
         pin.tri_verts = best_tri
         pin.tri_bary = best_bary
+
+
+def sync_pins_to_evaluated_mesh(mesh_transform: str) -> None:
+    """Refresh Pin `local_pos` to match current evaluated (Identity + BlendShape) vertex positions."""
+    if not mesh_transform or not cmds.objExists(mesh_transform):
+        return
+    try:
+        dag = camera_utils.get_mesh_shape_dag(mesh_transform)
+        fn_eval = om2.MFnMesh(dag)
+        V_eval = np.asarray(fn_eval.getPoints(om2.MSpace.kObject), dtype=np.float64)[:, :3]
+    except Exception:
+        return
+
+    n_verts = len(V_eval)
+    if n_verts == 0:
+        return
+    state = state_mod.GeoTrackerState.instance()
+    for pin in state.pins:
+        if pin.tri_verts is not None and pin.tri_bary is not None:
+            v0, v1, v2 = pin.tri_verts
+            b0, b1, b2 = pin.tri_bary
+            if 0 <= v0 < n_verts and 0 <= v1 < n_verts and 0 <= v2 < n_verts:
+                p_new = b0 * V_eval[v0] + b1 * V_eval[v1] + b2 * V_eval[v2]
+                pin.local_pos = (float(p_new[0]), float(p_new[1]), float(p_new[2]))
 
 
 def apply_identity_coeffs(
@@ -244,15 +378,7 @@ def apply_identity_coeffs(
         pass
 
     if update_pins:
-        state = state_mod.GeoTrackerState.instance()
-        n_verts = len(V_new)
-        for pin in state.pins:
-            if pin.tri_verts is not None and pin.tri_bary is not None:
-                v0, v1, v2 = pin.tri_verts
-                b0, b1, b2 = pin.tri_bary
-                if 0 <= v0 < n_verts and 0 <= v1 < n_verts and 0 <= v2 < n_verts:
-                    p_new = b0 * V_new[v0] + b1 * V_new[v1] + b2 * V_new[v2]
-                    pin.local_pos = (float(p_new[0]), float(p_new[1]), float(p_new[2]))
+        sync_pins_to_evaluated_mesh(mesh_transform)
 
     return True
 
@@ -261,8 +387,9 @@ def solve_reshape_from_pins(
     multi_frame: bool = True,
     rigidity: Optional[float] = None,
     keyframe: bool = True,
+    fit_expressions: Optional[bool] = None,
 ) -> Tuple[bool, float, str]:
-    """Jointly optimize 6-DoF pose(s) and 3DMM facial identity shape from pinned landmarks."""
+    """Jointly optimize 6-DoF pose(s), 3DMM identity shape, and optional FACS expressions from Pins."""
     state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
     cam = state.camera_transform
@@ -275,6 +402,16 @@ def solve_reshape_from_pins(
     V_neutral, basis = load_identity_basis(mesh)
     k_cnt = basis.shape[0]
     bind_pins_to_surface(mesh, state.pins)
+
+    use_expr = bool(state.reshape_fit_expressions) if fit_expressions is None else bool(fit_expressions)
+    exp_loaded = load_expression_basis(mesh) if use_expr else None
+    exp_names: List[str] = []
+    e_cnt = 0
+    if exp_loaded is not None:
+        exp_names, exp_basis = exp_loaded
+        e_cnt = len(exp_names)
+    else:
+        exp_basis = None
 
     cur_f = state.current_frame()
     if multi_frame:
@@ -302,23 +439,32 @@ def solve_reshape_from_pins(
     k1 = float(dist_coeffs[0]) if has_dist else 0.0
     k2 = float(dist_coeffs[1]) if has_dist else 0.0
 
-    # Precompute scaled neutral positions & PCA shape basis per pin
+    # Precompute scaled neutral positions, PCA shape basis & optional FACS expression deltas per pin
     pin_id_to_idx = {p.pin_id: i for i, p in enumerate(state.pins)}
     p0_pins = np.zeros((len(state.pins), 3), dtype=np.float64)
     d_pins = np.zeros((len(state.pins), k_cnt, 3), dtype=np.float64)
+    e_pins = np.zeros((len(state.pins), e_cnt, 3), dtype=np.float64) if e_cnt > 0 else None
+    n_verts_id = len(V_neutral)
     for i, pin in enumerate(state.pins):
         if pin.tri_verts is not None and pin.tri_bary is not None:
             v0, v1, v2 = pin.tri_verts
             b0, b1, b2 = pin.tri_bary
-            p0_pins[i] = (b0 * V_neutral[v0] + b1 * V_neutral[v1] + b2 * V_neutral[v2]) * scale
-            d_pins[i] = (b0 * basis[:, v0] + b1 * basis[:, v1] + b2 * basis[:, v2]) * scale
-        else:
-            p0_pins[i] = np.array(pin.local_pos, dtype=np.float64) * scale
+            if 0 <= v0 < n_verts_id and 0 <= v1 < n_verts_id and 0 <= v2 < n_verts_id:
+                p0_pins[i] = (b0 * V_neutral[v0] + b1 * V_neutral[v1] + b2 * V_neutral[v2]) * scale
+                d_pins[i] = (b0 * basis[:, v0] + b1 * basis[:, v1] + b2 * basis[:, v2]) * scale
+                if e_pins is not None and exp_basis is not None:
+                    e_pins[i] = (b0 * exp_basis[:, v0] + b1 * exp_basis[:, v1] + b2 * exp_basis[:, v2]) * scale
+                continue
+        p0_pins[i] = np.array(pin.local_pos, dtype=np.float64) * scale
+
+    from maya_geotracker import face_tracker
+    existing_bs_list = face_tracker.find_blendshape_nodes(mesh)
+    existing_bs = existing_bs_list[0] if existing_bs_list else None
 
     view = camera_utils.get_view_for_camera(cam)
     K_view, _w, _h = camera_utils.get_viewport_intrinsics(view)
 
-    # Snapshot initial pose & pin observations for each selected frame
+    # Snapshot initial pose, expressions & pin observations for each selected frame
     frame_data = []
     orig_t = cmds.currentTime(query=True)
     try:
@@ -336,6 +482,7 @@ def solve_reshape_from_pins(
             )
             R_init, t_init = camera_utils.get_object_to_cv_cam(mesh, cam)
             rv_init, _ = cv2.Rodrigues(R_init)
+            alpha0 = _read_frame_expression_weights(existing_bs, exp_names, f) if e_cnt > 0 else np.empty(0, dtype=np.float64)
             frame_data.append({
                 "frame": f,
                 "active_pins": active_pins,
@@ -344,6 +491,7 @@ def solve_reshape_from_pins(
                 "K": K_view.copy(),
                 "rvec0": rv_init.reshape(3),
                 "tvec0": t_init.reshape(3),
+                "alpha0": alpha0,
             })
     finally:
         cmds.currentTime(orig_t, edit=True)
@@ -353,6 +501,7 @@ def solve_reshape_from_pins(
 
     rig_val = float(rigidity) if rigidity is not None else float(state.reshape_rigidity)
     prior_w = rig_val * math.sqrt(max(1, len(frame_data)))
+    exp_prior_w = 1.25
 
     beta0 = np.zeros(k_cnt, dtype=np.float64)
     if state.identity_coeffs:
@@ -361,25 +510,35 @@ def solve_reshape_from_pins(
 
     n_frames = len(frame_data)
     pose_dim = n_frames * 6
+    id_end = pose_dim + k_cnt
+    alpha_inits = [fd["alpha0"] for fd in frame_data] if e_cnt > 0 else []
     x0 = np.concatenate(
-        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_data] + [beta0]
+        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_data] + [beta0] + alpha_inits
     )
     lb = np.full_like(x0, -np.inf)
     ub = np.full_like(x0, np.inf)
-    lb[pose_dim:] = -3.0
-    ub[pose_dim:] = 3.0
+    lb[pose_dim:id_end] = -3.0
+    ub[pose_dim:id_end] = 3.0
+    if e_cnt > 0:
+        lb[id_end:] = 0.0
+        ub[id_end:] = 1.0
 
     def residuals(params: np.ndarray) -> np.ndarray:
-        beta = params[pose_dim:]
+        beta = params[pose_dim:id_end]
         res_parts = []
-        # Compute 3D local positions of ALL pins once per evaluation: (P, 3)
-        P_all = p0_pins + np.einsum("k,pkc->pc", beta, d_pins)
+        P_id_all = p0_pins + np.einsum("k,pkc->pc", beta, d_pins)
 
         for m, fd in enumerate(frame_data):
             rv = params[m * 6: m * 6 + 3]
             tv = params[m * 6 + 3: m * 6 + 6]
             R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
-            P_sub = P_all[fd["p_indices"]]
+            p_idx = fd["p_indices"]
+            P_sub = P_id_all[p_idx]
+            if e_cnt > 0 and e_pins is not None:
+                a_start = id_end + m * e_cnt
+                alpha_m = params[a_start: a_start + e_cnt]
+                P_sub = P_sub + np.einsum("e,pec->pc", alpha_m, e_pins[p_idx])
+                res_parts.append(alpha_m * exp_prior_w)
             P_cv = (P_sub @ R_m.T) + tv.reshape(1, 3)
             z = np.maximum(P_cv[:, 2], 1e-4)
             xn = P_cv[:, 0] / z
@@ -411,28 +570,45 @@ def solve_reshape_from_pins(
         method="trf",
         loss="soft_l1",
         f_scale=2.0,
-        max_nfev=65 if multi_frame else 25,
+        max_nfev=65 if (multi_frame or e_cnt > 0) else 25,
     )
 
-    beta_new = np.clip(sol.x[pose_dim:], -3.0, 3.0)
+    beta_new = np.clip(sol.x[pose_dim:id_end], -3.0, 3.0)
     state.identity_coeffs = [float(v) for v in beta_new]
-    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=True)
+    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=False)
 
-    # Apply solved poses back to every frame (keeping original currentTime at end)
+    solved_alphas: List[np.ndarray] = []
+    if e_cnt > 0:
+        for m in range(n_frames):
+            a_start = id_end + m * e_cnt
+            solved_alphas.append(np.clip(sol.x[a_start: a_start + e_cnt], 0.0, 1.0))
+
+    max_alpha = float(max((float(np.max(a)) for a in solved_alphas), default=0.0))
+    bs_node_active = existing_bs
+    if e_cnt > 0 and (existing_bs is not None or max_alpha > 0.05):
+        bs_node_active = _ensure_blendshape_node(mesh)
+
+    # Apply solved poses & expressions back to every frame (keeping original currentTime at end)
+    P_id_new = p0_pins + np.einsum("k,pkc->pc", beta_new, d_pins)
     cur_mean_err = 0.0
+    cur_expr_summary = ""
     all_errs: List[float] = []
     try:
         for m, fd in enumerate(frame_data):
             f_num = fd["frame"]
             if f_num != state.current_frame():
                 cmds.currentTime(f_num, edit=True)
+            do_key = bool(keyframe or state.auto_keyframe)
+            if e_cnt > 0 and bs_node_active:
+                _apply_frame_expression_weights(bs_node_active, exp_names, solved_alphas[m], f_num, do_key)
+
             rv = sol.x[m * 6: m * 6 + 3]
             tv = sol.x[m * 6 + 3: m * 6 + 6].reshape(3, 1)
             R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
             animated_node = camera_utils.apply_cv_pose(
                 mesh, cam, R_m, tv, track_mode=state.track_mode
             )
-            if keyframe or state.auto_keyframe:
+            if do_key:
                 attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
                 cmds.setKeyframe(animated_node, attribute=attrs)
                 try:
@@ -446,8 +622,10 @@ def solve_reshape_from_pins(
                 except Exception:
                     pass
 
-            # Compute per-pin pixel reprojection error on this frame
-            P_f = np.array([p.local_pos for p in fd["active_pins"]], dtype=np.float64) * scale
+            p_idx = fd["p_indices"]
+            P_f = P_id_new[p_idx]
+            if e_cnt > 0 and e_pins is not None:
+                P_f = P_f + np.einsum("e,pec->pc", solved_alphas[m], e_pins[p_idx])
             proj, _ = cv2.projectPoints(P_f, rv.reshape(3, 1), tv, fd["K"], dist_coeffs)
             errs = np.linalg.norm(proj.reshape(-1, 2) - fd["obs_uv"], axis=1)
             all_errs.extend(errs.tolist())
@@ -455,16 +633,22 @@ def solve_reshape_from_pins(
                 for pin, err in zip(fd["active_pins"], errs):
                     pin.error_px = float(err)
                 cur_mean_err = float(np.mean(errs)) if len(errs) else 0.0
+                if e_cnt > 0:
+                    cur_expr_summary = _format_top_expressions(exp_names, solved_alphas[m])
     finally:
         if state.current_frame() != cur_f:
             cmds.currentTime(cur_f, edit=True)
 
+    sync_pins_to_evaluated_mesh(mesh)
     overall_err = float(np.mean(all_errs)) if all_errs else cur_mean_err
     state.last_mean_error = cur_mean_err if cur_mean_err > 0.0 else overall_err
     beta_norm = float(np.linalg.norm(beta_new))
+    if not cur_expr_summary and solved_alphas:
+        cur_expr_summary = _format_top_expressions(exp_names, solved_alphas[0])
+    expr_suffix = f" | Expr: {cur_expr_summary}" if cur_expr_summary else ""
     msg = (
         f"Reshaped '{mesh}' across {n_frames} frame(s) ({total_obs} pins) | "
-        f"Err: {overall_err:.2f} px | Shape ||b||={beta_norm:.2f}"
+        f"Err: {overall_err:.2f} px | Shape ||b||={beta_norm:.2f}{expr_suffix}"
     )
     state.last_status = msg
     state.save_to_scene()
@@ -594,10 +778,11 @@ def auto_reshape_from_footage(
     frames: Optional[List[int]] = None,
     rigidity: Optional[float] = None,
     keyframe: bool = True,
+    fit_expressions: Optional[bool] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[bool, float, str]:
-    """1-Click Auto-Reshape: detect 68 landmarks across 1 or more frames and solve 3DMM identity shape."""
-    from maya_geotracker import face_align
+    """1-Click Auto-Reshape: detect 68 landmarks and jointly solve 3DMM identity + FACS expressions."""
+    from maya_geotracker import face_align, face_tracker
 
     state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
@@ -628,10 +813,24 @@ def auto_reshape_from_footage(
     d_lm = basis[:, mesh_vids, :] * scale          # (K, M, 3)
     d_lm = np.transpose(d_lm, (1, 0, 2))           # (M, K, 3)
 
-    # Landmark weights: high on inner eyes/brows/nose/outer-mouth, softer on bearded jawline & inner lips
+    use_expr = bool(state.reshape_fit_expressions) if fit_expressions is None else bool(fit_expressions)
+    exp_loaded = load_expression_basis(mesh) if use_expr else None
+    exp_names: List[str] = []
+    e_cnt = 0
+    e_lm = None
+    if exp_loaded is not None:
+        exp_names, exp_basis = exp_loaded
+        e_cnt = len(exp_names)
+        e_lm = np.transpose(exp_basis[:, mesh_vids, :] * scale, (1, 0, 2))  # (M, E, 3)
+
+    # Landmark weights: boost eyes & outer/inner lips when expression fitting is enabled
     w_full = np.ones(68, dtype=np.float64)
     w_full[0:17] = 0.55
-    w_full[60:68] = 0.40
+    if e_cnt > 0:
+        w_full[36:60] = 1.30
+        w_full[60:68] = 1.10
+    else:
+        w_full[60:68] = 0.40
     lm_w = w_full[lm_slots]
 
     dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
@@ -639,6 +838,8 @@ def auto_reshape_from_footage(
     k1 = float(dist_coeffs[0]) if has_dist else 0.0
     k2 = float(dist_coeffs[1]) if has_dist else 0.0
     obj_5_init = face_align._get_mesh_5_landmarks_3d(mesh) * scale
+    existing_bs_list = face_tracker.find_blendshape_nodes(mesh)
+    existing_bs = existing_bs_list[0] if existing_bs_list else None
 
     frame_obs = []
     for idx_f, f_num in enumerate(target_frames):
@@ -663,22 +864,25 @@ def auto_reshape_from_footage(
             continue
         R_0, t_0, _err5 = pnp_5
         rv_0, _ = cv2.Rodrigues(R_0)
+        alpha0 = _read_frame_expression_weights(existing_bs, exp_names, f_num) if e_cnt > 0 else np.empty(0, dtype=np.float64)
         frame_obs.append({
             "frame": f_num,
             "obs_uv": lm68_2d[lm_slots],
             "K": K_f,
             "rvec0": rv_0.reshape(3),
             "tvec0": t_0.reshape(3),
+            "alpha0": alpha0,
         })
 
     if not frame_obs:
         return False, 0.0, "No face detected in the selected frame(s) for Auto-Reshape."
 
     if progress_cb:
-        progress_cb(len(target_frames), len(target_frames) + 1, f"Fitting 3DMM shape across {len(frame_obs)} frame(s)...")
+        progress_cb(len(target_frames), len(target_frames) + 1, f"Fitting 3DMM shape & expressions across {len(frame_obs)} frame(s)...")
 
     rig_val = float(rigidity) if rigidity is not None else float(state.reshape_rigidity)
     prior_w = rig_val * math.sqrt(float(len(frame_obs))) * 3.0
+    exp_prior_w = 2.2
 
     beta0 = np.zeros(k_cnt, dtype=np.float64)
     if state.identity_coeffs:
@@ -687,22 +891,33 @@ def auto_reshape_from_footage(
 
     n_frames = len(frame_obs)
     pose_dim = n_frames * 6
+    id_end = pose_dim + k_cnt
+    alpha_inits = [fd["alpha0"] for fd in frame_obs] if e_cnt > 0 else []
     x0 = np.concatenate(
-        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_obs] + [beta0]
+        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_obs] + [beta0] + alpha_inits
     )
     lb = np.full_like(x0, -np.inf)
     ub = np.full_like(x0, np.inf)
-    lb[pose_dim:] = -3.0
-    ub[pose_dim:] = 3.0
+    lb[pose_dim:id_end] = -3.0
+    ub[pose_dim:id_end] = 3.0
+    if e_cnt > 0:
+        lb[id_end:] = 0.0
+        ub[id_end:] = 1.0
 
     def residuals(params: np.ndarray) -> np.ndarray:
-        beta = params[pose_dim:]
-        P_lm = p0_lm + np.einsum("k,mkc->mc", beta, d_lm)
+        beta = params[pose_dim:id_end]
+        P_id_lm = p0_lm + np.einsum("k,mkc->mc", beta, d_lm)
         parts = []
         for m, fd in enumerate(frame_obs):
             rv = params[m * 6: m * 6 + 3]
             tv = params[m * 6 + 3: m * 6 + 6]
             R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
+            P_lm = P_id_lm
+            if e_cnt > 0 and e_lm is not None:
+                a_start = id_end + m * e_cnt
+                alpha_m = params[a_start: a_start + e_cnt]
+                P_lm = P_lm + np.einsum("e,mec->mc", alpha_m, e_lm)
+                parts.append(alpha_m * exp_prior_w)
             P_cv = (P_lm @ R_m.T) + tv.reshape(1, 3)
             z = np.maximum(P_cv[:, 2], 1e-4)
             xn = P_cv[:, 0] / z
@@ -731,37 +946,65 @@ def auto_reshape_from_footage(
         method="trf",
         loss="soft_l1",
         f_scale=4.0,
-        max_nfev=60,
+        max_nfev=75 if e_cnt > 0 else 60,
     )
 
     state.push_undo()
     bind_pins_to_surface(mesh, state.pins)
-    beta_new = np.clip(sol.x[pose_dim:], -3.0, 3.0)
+    beta_new = np.clip(sol.x[pose_dim:id_end], -3.0, 3.0)
     state.identity_coeffs = [float(v) for v in beta_new]
-    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=True)
+    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=False)
 
-    # Apply pose at current frame (if detected) or first detected frame without clobbering tracked range
+    solved_alphas: List[np.ndarray] = []
+    if e_cnt > 0:
+        for m in range(n_frames):
+            a_start = id_end + m * e_cnt
+            solved_alphas.append(np.clip(sol.x[a_start: a_start + e_cnt], 0.0, 1.0))
+
+    max_alpha = float(max((float(np.max(a)) for a in solved_alphas), default=0.0))
+    bs_node_active = existing_bs
+    if e_cnt > 0 and (existing_bs is not None or max_alpha > 0.05):
+        bs_node_active = _ensure_blendshape_node(mesh)
+
+    # Apply pose & expression at current frame (if detected) or first detected frame
     apply_m = 0
     for m, fd in enumerate(frame_obs):
         if fd["frame"] == cur_f:
             apply_m = m
             break
     fd_apply = frame_obs[apply_m]
+    do_key = bool(keyframe or state.auto_keyframe)
+
+    if e_cnt > 0 and bs_node_active:
+        if do_key and n_frames > 1:
+            for m, fd in enumerate(frame_obs):
+                if fd["frame"] != state.current_frame():
+                    cmds.currentTime(fd["frame"], edit=True)
+                _apply_frame_expression_weights(bs_node_active, exp_names, solved_alphas[m], fd["frame"], True)
+        if fd_apply["frame"] != state.current_frame():
+            cmds.currentTime(fd_apply["frame"], edit=True)
+        _apply_frame_expression_weights(bs_node_active, exp_names, solved_alphas[apply_m], fd_apply["frame"], do_key)
+
     rv_a = sol.x[apply_m * 6: apply_m * 6 + 3]
     tv_a = sol.x[apply_m * 6 + 3: apply_m * 6 + 6].reshape(3, 1)
     R_a, _ = cv2.Rodrigues(rv_a.reshape(3, 1))
-    if fd_apply["frame"] != cur_f:
+    if fd_apply["frame"] != state.current_frame():
         cmds.currentTime(fd_apply["frame"], edit=True)
     animated_node = camera_utils.apply_cv_pose(mesh, cam, R_a, tv_a, track_mode=state.track_mode)
-    if keyframe or state.auto_keyframe:
+    if do_key:
         cmds.setKeyframe(animated_node, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
     if state.current_frame() != cur_f:
         cmds.currentTime(cur_f, edit=True)
 
+    sync_pins_to_evaluated_mesh(mesh)
+
     # Measure unweighted mean pixel error across sampled frames
-    P_final = p0_lm + np.einsum("k,mkc->mc", beta_new, d_lm)
+    P_id_final = p0_lm + np.einsum("k,mkc->mc", beta_new, d_lm)
     all_errs: List[float] = []
     for m, fd in enumerate(frame_obs):
+        P_final = P_id_final
+        if e_cnt > 0 and e_lm is not None:
+            P_final = P_final + np.einsum("e,mec->mc", solved_alphas[m], e_lm)
         rv_m = sol.x[m * 6: m * 6 + 3].reshape(3, 1)
         tv_m = sol.x[m * 6 + 3: m * 6 + 6].reshape(3, 1)
         proj, _ = cv2.projectPoints(P_final, rv_m, tv_m, fd["K"], dist_coeffs)
@@ -770,6 +1013,8 @@ def auto_reshape_from_footage(
 
     mean_err = float(np.mean(all_errs)) if all_errs else 0.0
     beta_norm = float(np.linalg.norm(beta_new))
+    expr_summary = _format_top_expressions(exp_names, solved_alphas[apply_m]) if solved_alphas else ""
+    expr_suffix = f" | Expr: {expr_summary}" if expr_summary else ""
     if progress_cb:
         progress_cb(len(target_frames) + 1, len(target_frames) + 1, "Auto-Reshape done!")
     try:
@@ -779,7 +1024,7 @@ def auto_reshape_from_footage(
 
     msg = (
         f"Auto-Reshaped '{mesh}' ({len(frame_obs)} frame(s), {len(lm_slots)} landmarks) | "
-        f"Err: {mean_err:.1f} px | Shape ||b||={beta_norm:.2f}"
+        f"Err: {mean_err:.1f} px | Shape ||b||={beta_norm:.2f}{expr_suffix}"
     )
     state.last_status = msg
     state.save_to_scene()

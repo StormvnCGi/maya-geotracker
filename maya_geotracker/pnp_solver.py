@@ -96,10 +96,10 @@ def solve_pose_from_pins(
         errs = _compute_reprojection_errors(obj_pts, img_pts, R_new, t_new, K, dist_coeffs)
         return R_new, t_new, errs
 
-    # 4+ Pins: try iterative PnP from current pose AND global SQPNP, pick lowest error
+    # 4+ Pins: try iterative PnP from current pose AND global SQPNP, pick lowest L2 RMSE
     best_R, best_t = R_init, t_init
     best_errs = _compute_reprojection_errors(obj_pts, img_pts, R_init, t_init, K, dist_coeffs)
-    best_mean = float(np.mean(best_errs))
+    best_rms = float(np.sqrt(np.mean(best_errs * best_errs)))
 
     try:
         ok, rv, tv = cv2.solvePnP(
@@ -115,13 +115,13 @@ def solve_pose_from_pins(
         if ok and float(tv[2, 0]) > 1e-4:
             R_c = _rodrigues_to_matrix(rv)
             errs_c = _compute_reprojection_errors(obj_pts, img_pts, R_c, tv, K, dist_coeffs)
-            mean_c = float(np.mean(errs_c))
-            if mean_c < best_mean:
-                best_R, best_t, best_errs, best_mean = R_c, tv, errs_c, mean_c
+            rms_c = float(np.sqrt(np.mean(errs_c * errs_c)))
+            if rms_c + 1e-6 < best_rms:
+                best_R, best_t, best_errs, best_rms = R_c, tv, errs_c, rms_c
     except cv2.error:
         pass
 
-    if best_mean > 2.0:
+    if best_rms > 2.0:
         try:
             ok, rv, tv = cv2.solvePnP(
                 obj_pts, img_pts, K, dist_coeffs, flags=cv2.SOLVEPNP_SQPNP
@@ -131,9 +131,9 @@ def solve_pose_from_pins(
                 if float(tv[2, 0]) > 1e-4:
                     R_c = _rodrigues_to_matrix(rv)
                     errs_c = _compute_reprojection_errors(obj_pts, img_pts, R_c, tv, K, dist_coeffs)
-                    mean_c = float(np.mean(errs_c))
-                    if mean_c < best_mean:
-                        best_R, best_t, best_errs, best_mean = R_c, tv, errs_c, mean_c
+                    rms_c = float(np.sqrt(np.mean(errs_c * errs_c)))
+                    if rms_c + 1e-6 < best_rms:
+                        best_R, best_t, best_errs, best_rms = R_c, tv, errs_c, rms_c
         except cv2.error:
             pass
 
@@ -240,7 +240,9 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
         from maya_geotracker import face_reshape
         if face_reshape.is_reshapable_mesh(state.mesh_transform):
             ok, mean_err, _msg = face_reshape.solve_reshape_from_pins(
-                multi_frame=False, keyframe=keyframe or state.auto_keyframe
+                multi_frame=False,
+                keyframe=keyframe or state.auto_keyframe,
+                fit_expressions=state.reshape_fit_expressions,
             )
             return ok, mean_err
 

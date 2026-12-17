@@ -72,6 +72,7 @@ class GeoTrackerState:
         self.identity_coeffs: List[float] = []
         self.live_reshape_face: bool = False
         self.reshape_rigidity: float = 3.5
+        self.reshape_fit_expressions: bool = True
 
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
@@ -154,6 +155,14 @@ class GeoTrackerState:
                 pose = {a: float(cmds.getAttr(f"{target}.{a}")) for a in AXIS_NAMES}
             except Exception:
                 pose = None
+        bs_weights: Optional[Dict[str, float]] = None
+        bs = self.blendshape_node
+        if bs and cmds.objExists(bs) and cmds.nodeType(bs) == "blendShape":
+            try:
+                t_names = cmds.listAttr(f"{bs}.w", multi=True) or []
+                bs_weights = {str(t): float(cmds.getAttr(f"{bs}.{t}")) for t in t_names if t}
+            except Exception:
+                bs_weights = None
         return {
             "frame": cur_f,
             "target_node": target,
@@ -165,6 +174,8 @@ class GeoTrackerState:
             ],
             "targets_by_frame": copy.deepcopy(self.targets_by_frame),
             "identity_coeffs": list(self.identity_coeffs),
+            "bs_node": bs if bs_weights is not None else "",
+            "bs_weights": bs_weights,
         }
 
     def _restore_snapshot(self, snap: dict) -> None:
@@ -193,10 +204,25 @@ class GeoTrackerState:
         target = snap.get("target_node") or self.active_target_node()
         pose = snap.get("pose")
         snap_f = snap.get("frame")
+        if snap_f is not None and snap_f != self.current_frame():
+            try:
+                cmds.currentTime(snap_f, edit=True)
+            except Exception:
+                pass
+        bs_node = snap.get("bs_node") or self.blendshape_node
+        bs_weights = snap.get("bs_weights")
+        if bs_weights and bs_node and cmds.objExists(bs_node) and cmds.nodeType(bs_node) == "blendShape":
+            try:
+                for t_name, w_val in bs_weights.items():
+                    plug = f"{bs_node}.{t_name}"
+                    if cmds.objExists(plug) and not cmds.getAttr(plug, lock=True):
+                        cmds.setAttr(plug, float(w_val))
+                        if self.auto_keyframe:
+                            cmds.setKeyframe(bs_node, attribute=t_name, value=float(w_val))
+            except Exception:
+                pass
         if target and pose and cmds.objExists(target):
             try:
-                if snap_f is not None and snap_f != self.current_frame():
-                    cmds.currentTime(snap_f, edit=True)
                 for a, val in pose.items():
                     cmds.setAttr(f"{target}.{a}", val)
                 if self.auto_keyframe:
@@ -376,6 +402,7 @@ class GeoTrackerState:
             "identity_coeffs": [float(v) for v in self.identity_coeffs],
             "live_reshape_face": bool(self.live_reshape_face),
             "reshape_rigidity": float(self.reshape_rigidity),
+            "reshape_fit_expressions": bool(self.reshape_fit_expressions),
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -434,6 +461,8 @@ class GeoTrackerState:
         self.live_reshape_face = bool(payload.get("live_reshape_face", False))
         rig = float(payload.get("reshape_rigidity", 3.5) or 3.5)
         self.reshape_rigidity = rig if rig > 0.0 else 3.5
+        fit_expr = payload.get("reshape_fit_expressions", True)
+        self.reshape_fit_expressions = True if fit_expr is None else bool(fit_expr)
 
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
