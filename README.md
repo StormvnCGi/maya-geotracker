@@ -1,4 +1,4 @@
-# Maya GeoTracker
+<img width="2246" height="1326" alt="image" src="https://github.com/user-attachments/assets/4956968d-07d0-4aa5-9f12-defe20746d03" /># Maya GeoTracker
 
 A model-based 3D object, face, and camera tracker for **Autodesk Maya 2022 – 2026** (PySide2 / PySide6 + Viewport 2.0 + OpenCV + SciPy), inspired by KeenTools GeoTracker.
 
@@ -11,6 +11,7 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 ---
 
 ## Interactive Smart Select (AI) & Visual Auto-Roto Mask (`v0.9.4`)
+<img width="2246" height="1326" alt="Screenshot 2026-12-17 210950" src="https://github.com/user-attachments/assets/b2d22958-2bd5-4ad8-905f-f8fb65546033" />
 
 ![Maya GeoTracker Smart Select AI & Interactive Auto-Roto](docs/smart_select_roto_v094.jpg)
 
