@@ -3,8 +3,8 @@
 Usage:
     Drag and drop this file directly into the Autodesk Maya Viewport.
     It will:
-      1. Install `opencv-python` and `scipy` into `<tool_folder>/vendor/` using Maya's `mayapy`
-         (leaving Maya's built-in NumPy untouched).
+      1. Install `opencv-python`, `scipy`, `onnxruntime`, and `flatbuffers` into `<tool_folder>/vendor/`
+         using Maya's `mayapy` (leaving Maya's built-in NumPy untouched).
       2. Add a `GeoTracker` launch button to your currently active Maya Shelf.
       3. Launch Maya GeoTracker immediately.
 """
@@ -40,8 +40,14 @@ def _ensure_dependencies() -> bool:
         if os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
 
-    missing = [pkg for pkg in ("cv2", "scipy") if importlib.util.find_spec(pkg) is None]
-    if not missing:
+    required = [
+        ("cv2", "opencv-python<4.12"),
+        ("scipy", "scipy<1.15"),
+        ("onnxruntime", "onnxruntime<1.21"),
+        ("flatbuffers", "flatbuffers"),
+    ]
+    missing_pkgs = [pip_spec for mod_name, pip_spec in required if importlib.util.find_spec(mod_name) is None]
+    if not missing_pkgs:
         return True
 
     mayapy = _find_mayapy()
@@ -50,7 +56,7 @@ def _ensure_dependencies() -> bool:
             title="Maya GeoTracker Installer",
             message=(
                 "Could not locate `mayapy` automatically.\n"
-                f"Please install opencv-python and scipy manually into:\n{VENDOR_DIR}"
+                f"Please install {', '.join(missing_pkgs)} manually into:\n{VENDOR_DIR}"
             ),
             button=["OK"],
         )
@@ -59,7 +65,7 @@ def _ensure_dependencies() -> bool:
     ans = cmds.confirmDialog(
         title="Maya GeoTracker - Install Dependencies",
         message=(
-            f"Missing Python packages: {', '.join(missing)}\n\n"
+            f"Missing Python packages: {', '.join(missing_pkgs)}\n\n"
             f"Install compatible versions into:\n{VENDOR_DIR}\n"
             "(Will not modify Maya's built-in NumPy or C: drive user folder.)"
         ),
@@ -79,8 +85,7 @@ def _ensure_dependencies() -> bool:
         "--target",
         VENDOR_DIR,
         "--no-deps",
-        "opencv-python<4.12",
-        "scipy<1.15",
+        *missing_pkgs,
     ]
     print("[Maya GeoTracker] Running:", " ".join(cmd))
     try:

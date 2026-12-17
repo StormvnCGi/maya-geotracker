@@ -27,6 +27,7 @@ from maya_geotracker import (
     mask_painter,
     face_tracker,
     face_reshape,
+    icons,
 )
 
 
@@ -76,12 +77,12 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.9.3"
+    WINDOW_TITLE = "Maya GeoTracker v0.9.4"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(560)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
         self.state = state_mod.GeoTrackerState.instance()
@@ -122,7 +123,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         for label, unit in camera_utils.FPS_OPTIONS:
             self.fps_combo.addItem(label, unit)
         self.sync_gate_btn = QtWidgets.QPushButton("Gate OK")
-        self.sync_gate_btn.setFixedWidth(92)
+        self.sync_gate_btn.setIcon(icons.get_icon("camera"))
+        self.sync_gate_btn.setFixedWidth(98)
         header_layout.addWidget(self.fps_combo, 0, 1)
         header_layout.addWidget(self.sync_gate_btn, 0, 2)
 
@@ -138,6 +140,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         header_layout.addLayout(mode_row, 1, 1, 1, 2)
 
         self.load_plate_btn = QtWidgets.QPushButton("Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...")
+        self.load_plate_btn.setIcon(icons.get_icon("film"))
         self.load_plate_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
         self.load_plate_btn.setMinimumHeight(28)
         header_layout.addWidget(self.load_plate_btn, 2, 0, 1, 3)
@@ -146,12 +149,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         # === Main Tab Widget ===
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._build_track_tab(), "1. Track")
-        self.tabs.addTab(self._build_masks_tab(), "2. Masks")
-        self.tabs.addTab(self._build_optics_tab(), "3. Optics")
-        self.tabs.addTab(self._build_facetrack_tab(), "4. FaceTrack")
-        self.tabs.addTab(self._build_display_tab(), "5. Display")
-        self.tabs.addTab(self._build_texture_export_tab(), "6. Export")
+        self.tabs.setIconSize(QtCore.QSize(13, 13))
+        self.tabs.addTab(self._build_track_tab(), icons.get_icon("pin"), "1. Track")
+        self.tabs.addTab(self._build_masks_tab(), icons.get_icon("mask"), "2. Masks")
+        self.tabs.addTab(self._build_optics_tab(), icons.get_icon("optics"), "3. Optics")
+        self.tabs.addTab(self._build_facetrack_tab(), icons.get_icon("face"), "4. FaceTrack")
+        self.tabs.addTab(self._build_display_tab(), icons.get_icon("display"), "5. Display")
+        self.tabs.addTab(self._build_texture_export_tab(), icons.get_icon("export"), "6. Export")
         root.addWidget(self.tabs, 1)
 
         # === Persistent Progress & Status Bar ===
@@ -182,6 +186,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         sg.addWidget(QtWidgets.QLabel("Camera:"), 0, 0)
         self.cam_combo = QtWidgets.QComboBox()
         self.active_cam_btn = QtWidgets.QPushButton("Active View")
+        self.active_cam_btn.setIcon(icons.get_icon("camera"))
         sg.addWidget(self.cam_combo, 0, 1)
         sg.addWidget(self.active_cam_btn, 0, 2)
 
@@ -190,11 +195,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mesh_edit.setReadOnly(True)
         self.mesh_edit.setPlaceholderText("Pick mesh or create a preset below...")
         self.pick_mesh_btn = QtWidgets.QPushButton("From Selection")
+        self.pick_mesh_btn.setIcon(icons.get_icon("mesh"))
         sg.addWidget(self.mesh_edit, 1, 1)
         sg.addWidget(self.pick_mesh_btn, 1, 2)
 
         sg.addWidget(QtWidgets.QLabel("Quick Preset:"), 2, 0)
         self.preset_combo = QtWidgets.QComboBox()
+        self.preset_combo.setMinimumWidth(135)
+        self.preset_combo.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self._refresh_preset_combo()
         preset_btns = QtWidgets.QHBoxLayout()
         preset_btns.setSpacing(3)
@@ -204,10 +212,16 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             "Add your own .obj/.fbx/.ma/.mb head or object mesh into assets/custom/ presets"
         )
         self.center_geo_btn = QtWidgets.QPushButton("Center")
+        self.center_geo_btn.setIcon(icons.get_icon("center"))
         self.center_geo_btn.setToolTip("Move target mesh to center of camera view (KeenTools Center Geo)")
         self.auto_align_btn = QtWidgets.QPushButton("Auto-Face")
+        self.auto_align_btn.setIcon(icons.get_icon("face"))
+        self.auto_align_btn.setMinimumWidth(88)
         self.auto_align_btn.setToolTip("1-Click Auto-Align Head/Face Mask onto detected face in current frame")
-        self.auto_align_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        self.auto_align_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold; padding: 4px 7px;")
+        for pb in (self.create_preset_btn, self.add_custom_preset_btn, self.center_geo_btn, self.auto_align_btn):
+            if pb is not self.auto_align_btn:
+                pb.setStyleSheet("padding: 4px 6px;")
         preset_btns.addWidget(self.create_preset_btn)
         preset_btns.addWidget(self.add_custom_preset_btn)
         preset_btns.addWidget(self.center_geo_btn)
@@ -222,6 +236,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         pl.setSpacing(5)
 
         self.toggle_tool_btn = QtWidgets.QPushButton("Activate Pin Tool")
+        self.toggle_tool_btn.setIcon(icons.get_icon("pin"))
         self.toggle_tool_btn.setCheckable(True)
         self.toggle_tool_btn.setMinimumHeight(30)
         pl.addWidget(self.toggle_tool_btn)
@@ -246,9 +261,11 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         solve_row = QtWidgets.QHBoxLayout()
         solve_row.setSpacing(4)
         self.undo_btn = QtWidgets.QPushButton("Undo")
-        self.undo_btn.setFixedWidth(46)
+        self.undo_btn.setIcon(icons.get_icon("undo"))
+        self.undo_btn.setFixedWidth(62)
         self.redo_btn = QtWidgets.QPushButton("Redo")
-        self.redo_btn.setFixedWidth(46)
+        self.redo_btn.setIcon(icons.get_icon("redo"))
+        self.redo_btn.setFixedWidth(62)
         self.prev_pin_frame_btn = QtWidgets.QPushButton("< Pin")
         self.next_pin_frame_btn = QtWidgets.QPushButton("Pin >")
         self.del_pin_key_btn = QtWidgets.QPushButton("Del Key")
@@ -342,6 +359,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         analyze_row = QtWidgets.QHBoxLayout()
         analyze_row.setSpacing(5)
         self.analyze_btn = QtWidgets.QPushButton("Pre-Cache Shot to RAM (Faster Track / Refine)")
+        self.analyze_btn.setIcon(icons.get_icon("ram"))
         self.analyze_btn.setToolTip(
             "Optional: Pre-loads frames into RAM once (zero disk I/O).\n"
             "Recommended for 2K/4K or long PNG sequences before Track / Refine.\n"
@@ -368,17 +386,20 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             "QPushButton:hover { background-color: #269688; }"
             "QPushButton:pressed { background-color: #165950; }"
         )
-        self.track_back_btn = QtWidgets.QPushButton("<< Track Back")
+        self.track_back_btn = QtWidgets.QPushButton("Track Back")
+        self.track_back_btn.setIcon(icons.get_icon("track_back"))
         self.track_back_btn.setStyleSheet(track_btn_style)
         self.track_back_btn.setMinimumHeight(28)
         self.step_back_btn = QtWidgets.QPushButton("< -1")
         self.step_back_btn.setMinimumHeight(28)
         self.step_fwd_btn = QtWidgets.QPushButton("+1 >")
         self.step_fwd_btn.setMinimumHeight(28)
-        self.track_fwd_btn = QtWidgets.QPushButton("Track Fwd >>")
+        self.track_fwd_btn = QtWidgets.QPushButton("Track Fwd")
+        self.track_fwd_btn.setIcon(icons.get_icon("track_fwd"))
         self.track_fwd_btn.setStyleSheet(track_btn_style)
         self.track_fwd_btn.setMinimumHeight(28)
         self.stop_track_btn = QtWidgets.QPushButton("Stop")
+        self.stop_track_btn.setIcon(icons.get_icon("stop"))
         self.stop_track_btn.setMinimumHeight(28)
         self.stop_track_btn.setEnabled(False)
         self.stop_track_btn.setStyleSheet("background-color: #8b2626; color: white; font-weight: bold;")
@@ -390,6 +411,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         tl.addLayout(transport_row)
 
         self.refine_btn = QtWidgets.QPushButton("Refine Between Pin Keys (Bidirectional Zero-Drift)")
+        self.refine_btn.setIcon(icons.get_icon("refine"))
         self.refine_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
         self.refine_btn.setMinimumHeight(26)
         tl.addWidget(self.refine_btn)
@@ -402,7 +424,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.smooth_win_spin.setValue(5)
         smooth_row.addWidget(self.smooth_win_spin)
         self.smooth_btn = QtWidgets.QPushButton("Smooth Track")
+        self.smooth_btn.setIcon(icons.get_icon("smooth"))
         self.worst_frame_btn = QtWidgets.QPushButton("Jump Worst Frame")
+        self.worst_frame_btn.setIcon(icons.get_icon("warning"))
         self.worst_frame_btn.setToolTip(
             "Jump to the lowest-confidence tracked frame (fewest Optical Flow inliers) to place a corrective Pin Key"
         )
@@ -455,9 +479,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         m2l.addWidget(m2d_desc)
 
         m2d_paint_row = QtWidgets.QHBoxLayout()
-        self.paint_mask2d_btn = QtWidgets.QPushButton("Paint 2D Mask Directly on Footage...")
+        self.paint_mask2d_btn = QtWidgets.QPushButton("Paint 2D Mask & Auto-Roto...")
+        self.paint_mask2d_btn.setIcon(icons.get_icon("wand"))
         self.paint_mask2d_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
         self.paint_mask2d_btn.setMinimumHeight(28)
+        self.paint_mask2d_btn.setToolTip(
+            "Open Interactive 2D Mask Painter & Auto-Roto (Hands/Skin, AI Person, AI Object, Smart GrabCut Snap & Auto-Track All Frames)"
+        )
         self.seq_mask2d_cb = QtWidgets.QCheckBox("Sequence")
         self.seq_mask2d_cb.setToolTip("When checked, each frame looks only for its own numbered mask file (no fallback)")
         m2d_paint_row.addWidget(self.paint_mask2d_btn, 1)

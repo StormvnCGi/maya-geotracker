@@ -1,4 +1,14 @@
-### What's New in v0.9.3
-- **Expression-Aware Reshape (`Fit Expressions` — Open Mouth / Smile / Blink)**: Both `Auto-Reshape Face` and `Reshape Face from Pins` (including `Live Reshape on Pin Drag`) now jointly fit the 30 static Identity PCA modes (`Orig` shape) AND 17 Light-Stage FACS BlendShapes (`jawOpen`, smiles, eye blinks, cheek squint), with deformed-surface Pin sync and Undo/Redo for both shape and expression weights.
-- **Responsive Pin Dragging Fix (`pnp_solver.py` + Plugin)**: Switched 4+ pin PnP candidate selection from L1-mean to L2-RMSE (matching OpenCV `solvePnP`), and switched unpinned-frame pin dragging to KeenTools-style progressive pinning so dragging a pin smoothly pulls the mesh without untouched riding pins fighting against it.
-- **Hand-Cleaned All-Quad ICT-FaceKit `Head` & Smooth `Face Mask`**: Updated **`Head (VFX Clean)`** (`7,153` verts / `6,954` quads, clean hollow eyes/mouth/nostrils/ears) and **`Face Mask (VFX Front)`** (`4,664` verts / `4,496` quads, smooth hand-trimmed border, `60/68` landmarks) with exact 1:1 mapping to all 17 FACS BlendShapes, 30 PCA Identity modes, and 68 landmarks.
+### What's New in v0.9.4
+- **Studio HiDPI Vector Icons & Smart Auto-Fit Canvas (`v0.9.4`)**:
+  - Crisp 2x HiDPI procedural vector icons across the main GeoTracker window (tabs, track controls, solver buttons) and Mask Painter toolbar/playback transport (`maya_geotracker/icons.py`).
+  - **Automatic Canvas Fit (`Auto-Fit`)** in Mask Painter: footage fits cleanly edge-to-edge automatically on open, window resize, and footage resolution changes; manual wheel zoom / MMB pan is preserved, and pressing **`F`**, **MMB double-click**, or clicking **`Fit`** re-enables Auto-Fit anytime.
+- **SynthEyes-Style `Smart Select (AI)` Interactive Masking (`MobileSAM ONNX`)**:
+  - Click **`LMB (+)`** to select any object (hand, phone, cup, mic, person) or **`RMB (-)`** to exclude unwanted areas — AI segments crisp edges immediately (~30 ms after first frame encode) with zero manual button clicks needed.
+  - Drag a **cyan Box (`LMB Drag`)** around any object for instant AI isolation, tweak **`Expand (px)`** in real time, bake multiple objects with **`+ Add Object`**, or undo/redo prompts cleanly (`Ctrl+Z` / `Reset Pts`).
+  - Uses bundled Apache-2.0 **MobileSAM** (`mobile_sam_image_encoder.onnx` + `sam_mask_decoder_multi.onnx`) via `onnxruntime` (auto-installed into `vendor/` by `drag_drop_install.py`), with automatic OpenCV GrabCut fallback when `onnxruntime` is absent.
+- **Built-in Playback & Timeline Scrubber inside Mask Painter**:
+  - Added **`Play / Pause` (`Space`)**, **Timeline Scrubber Slider**, first/last/step controls, **`Loop`** toggle, scene-FPS sync, and live **`MASKED` / `EMPTY`** badge so you can preview full roto sequences smoothly right inside the window.
+- **AI-Guided `<< Track Back` / `Track Fwd >>` / `Track All` & Live Preview (`v0.9.4`)**:
+  - Watch the mask and tracked `+`/`-` pins update **live on the canvas frame-by-frame** while tracking; press **`Stop`** anytime to halt right on that frame, refine `+`/`-` or paint/erase, and resume **`Track Fwd >>`** or **`<< Track Back`**.
+  - Added anti-overflow stability guards (best-of-4 MobileSAM IoU selection against optical-flow warp, exterior negative ring anchors, forward-backward LK point filtering, and un-dilated inter-frame tracking so `Expand` never snowballs across frames).
+  - Still includes 1-click **`Hands / Skin (Fast)`**, **`AI Person (PP-HumanSeg)`**, **`AI Foreground Object (U2-Net)`**, and ultra-fast **`Green / Blue Screen (Chroma)`** (auto-absorbs background `+` markers in <10 ms/frame) batch Auto-Roto modes (`Auto-Roto Frame` / `Auto-Roto All`) with live canvas preview.

@@ -21,6 +21,10 @@ ICT_FACS_NPZ = os.path.join(ASSETS_DIR, "ict_vfx_head_facs.npz")
 ICT_IDENTITY_NPZ = os.path.join(ASSETS_DIR, "ict_vfx_head_identity.npz")
 YUNET_ONNX = os.path.join(ASSETS_DIR, "face_detection_yunet_2023mar.onnx")
 PFLD_ONNX = os.path.join(ASSETS_DIR, "pfld_landmarks.onnx")
+PPHUMANSEG_ONNX = os.path.join(ASSETS_DIR, "human_segmentation_pphumanseg_2023mar.onnx")
+U2NETP_ONNX = os.path.join(ASSETS_DIR, "u2netp.onnx")
+MOBILESAM_ENCODER_ONNX = os.path.join(ASSETS_DIR, "mobile_sam_image_encoder.onnx")
+MOBILESAM_DECODER_ONNX = os.path.join(ASSETS_DIR, "sam_mask_decoder_multi.onnx")
 
 PRESET_ID_ATTR = "geoTrackPresetId"
 SOURCE_VERT_MAP_ATTR = "geoTrackSourceVertMap"

@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 - **Persistent 3D Pins & Visual Pin Keyframes**: Pins ride along on the 3D mesh across frames; clickable `[F0] [F86] [F147]` pills in the UI and gold special ticks on Maya's Time Slider highlight every Pin Keyframe.
 - **1-Click Neural `Auto-Reshape Face` & FaceBuilder 3DMM (`v0.9.2 – v0.9.3` — `4. FaceTrack` Tab)**: Click **`Auto-Reshape (This Frame)`** or **`Auto-Reshape (Multi-Frame)`** to automatically detect 68 facial landmarks via **PFLD + YuNet** and jointly fit **Head (VFX Clean)** or **Face Mask (VFX Front)** across **30 static Identity modes + 17 FACS Expressions (`Fit Expressions`: open mouth, smile, blink)** in 1 click (or refine further with **Live Reshape on Pin Drag**, **Multi-Angle Pin Reshape**, **Rigidity**, and **Reset Shape** while keeping `Orig` anatomy clean).
 - **Deformable BlendShape Face Tracking (`v0.9` — `4. FaceTrack` Tab)**: Track facial expressions (`jawOpen`, smiles, frowns, pucker, brow lift/frown, eye blinks, cheek squint) over rigid head motion using Optical Flow + Soft-L1 BlendShape solver, or generate 13 anatomical FACS BlendShapes on `Head` / `Face Mask` in 1 click.
-- **Interactive 2D Mask Painter (`v0.9` — `2. Masks` Tab)**: Paint & erase occlusion mattes directly on your footage inside Maya with mesh wireframe overlay, **Static** or **Per-Frame Sequence** modes, and **Optical Flow Warp (`Warp Flow -> Next`)** to follow moving obstacles without leaving Maya.
+- **SynthEyes-Style `Smart Select (AI)`, Mask Playback & 3-Mode Auto-Roto (`v0.9.4` — `2. Masks` Tab)**: Click **`LMB (+)` / `RMB (-)`** or **drag a Box** to isolate any object in real time (~30 ms/click) using **MobileSAM ONNX**, adjust **`Expand (px)`**, preview full sequences with the built-in **`Play / Pause (Space)` + Timeline Scrubber**, and run AI-guided **`Auto-Track Mask (All)`** or 1-click **`Hands / Skin`, `AI Person (PP-HumanSeg)`, `AI Foreground Object (U2-Net)`** across the whole shot.
 - **4K & Heavy Mesh (>20k Polys) Acceleration (`v0.9`)**: Selectable **Track Res** (`Auto 1080p (Fast 4K)`, `Full Native`, `720p`), cached mesh topology, vectorized 3D backface culling, and native BVH `autoUniformGridParams()` raycast acceleration.
 - **After Effects World Scale (`v0.9` — `6. Export` Tab)**: Export `.ma + null_*` scenes scaled by `1x / 10x / 50x / 100x` for compact After Effects 3D setups.
 - **Track Diagnostics & 3D Pin Locators (`v0.8`)**: Click **Jump Worst Frame** to locate the lowest-confidence tracked frame immediately, and generate **Live or World-Space Baked 3D Locators** at every Pin for FX/props/Nuke.
@@ -40,7 +40,7 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 2. Unzip it to a permanent folder (e.g. `D:\MayaTools\maya-geotracker`) — **do not delete this folder after installing**.
 3. Open **Autodesk Maya 2022 – 2026** and select the Shelf tab where you want the button (e.g. `Custom`).
 4. **Drag and drop `drag_drop_install.py` directly into the Maya Viewport.**
-5. Click **Install** when prompted — it installs `opencv-python` and `scipy` into the local `vendor/` folder (without touching Maya's built-in NumPy), adds a **GeoTracker** Shelf button, and launches the tool.
+5. Click **Install** when prompted — it installs `opencv-python`, `scipy`, `onnxruntime`, and `flatbuffers` into the local `vendor/` folder (without touching Maya's built-in NumPy), adds a **GeoTracker** Shelf button, and launches the tool.
 
 ### Manual Launch (Script Editor — Python)
 ```python
@@ -73,7 +73,7 @@ maya_geotracker.show()
 1. Vào trang [**Releases**](https://github.com/StormvnCGi/maya-geotracker/releases) tải file **`.zip`** bản mới nhất.
 2. Giải nén ra một thư mục cố định (ví dụ `D:\MayaTools\maya-geotracker`) — **không xóa thư mục này sau khi cài**.
 3. Mở **Autodesk Maya**, chọn tab **Shelf** muốn đặt nút (ví dụ `Custom`), rồi **kéo file `drag_drop_install.py` thả trực tiếp vào Viewport Maya**.
-4. Bấm **`Install`** khi hộp thoại hiện lên (cần có Internet lần đầu để tự cài `opencv-python` và `scipy` vào thư mục `vendor/` cục bộ). Nút **`GeoTracker`** sẽ tự tạo trên Shelf và mở tool ngay!
+4. Bấm **`Install`** khi hộp thoại hiện lên (cần có Internet lần đầu để tự cài `opencv-python`, `scipy`, `onnxruntime` vào thư mục `vendor/` cục bộ). Nút **`GeoTracker`** sẽ tự tạo trên Shelf và mở tool ngay!
 
 ### Quy trình sử dụng nhanh
 1. Chọn **`Scene FPS`** đúng với footage (mặc định `25 fps`) → bấm **`Load Video (.mp4/.mov) or Image Sequence & Auto-Create Camera...`** để nạp video hoặc chuỗi ảnh (tool tự tạo camera, khớp tỷ lệ và đặt timeline).
@@ -90,7 +90,7 @@ maya_geotracker.show()
 
 ## Requirements
 - Autodesk Maya 2022 – 2026 (`PySide2` or `PySide6`)
-- `opencv-python<4.12` and `scipy<1.15` (auto-installed locally by `drag_drop_install.py`)
+- `opencv-python<4.12`, `scipy<1.15`, `onnxruntime<1.21`, and `flatbuffers` (auto-installed locally into `vendor/` by `drag_drop_install.py`)
 
 ## License
 MIT License — see [LICENSE](LICENSE).

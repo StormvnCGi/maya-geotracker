@@ -1,0 +1,23 @@
+Auto-Roto Segmentation Models (Apache-2.0 License)
+====================================================
+
+1. PP-HumanSeg (`assets/human_segmentation_pphumanseg_2023mar.onnx`)
+   Source: OpenCV Model Zoo / PaddleSeg
+   https://github.com/opencv/opencv_zoo/tree/main/models/human_segmentation_pphumanseg
+   License: Apache License 2.0
+
+2. U2-Net-P (`assets/u2netp.onnx`)
+   Source: Xuebin Qin et al. (U2-Net: Going Deeper with Nested U-Structure for Salient Object Detection)
+   ONNX export: https://huggingface.co/edgetools/u2netp
+   License: Apache License 2.0
+
+3. MobileSAM (`assets/mobile_sam_image_encoder.onnx`, `assets/sam_mask_decoder_multi.onnx`)
+   Source: Chaoning Zhang et al. (Faster Segment Anything: Towards Lightweight SAM for Mobile Applications)
+   https://github.com/ChaoningZhang/MobileSAM
+   ONNX export: https://huggingface.co/Acly/MobileSAM
+   License: Apache License 2.0
+
+4. ONNX Runtime (`vendor/onnxruntime` auto-installed per user by `drag_drop_install.py`)
+   Source: Microsoft Corporation
+   https://github.com/microsoft/onnxruntime
+   License: MIT License
