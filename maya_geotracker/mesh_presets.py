@@ -18,6 +18,7 @@ ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
 CUSTOM_PRESETS_DIR = os.path.join(ASSETS_DIR, "custom")
 ICT_HEAD_OBJ = os.path.join(ASSETS_DIR, "ict_vfx_head.obj")
 ICT_FACS_NPZ = os.path.join(ASSETS_DIR, "ict_vfx_head_facs.npz")
+ICT_IDENTITY_NPZ = os.path.join(ASSETS_DIR, "ict_vfx_head_identity.npz")
 
 PRESET_ID_ATTR = "geoTrackPresetId"
 SOURCE_VERT_MAP_ATTR = "geoTrackSourceVertMap"

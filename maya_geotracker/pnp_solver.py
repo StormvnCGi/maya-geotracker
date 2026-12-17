@@ -236,6 +236,14 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
     if not state.mesh_transform or not state.camera_transform or not active_pins:
         return False, 0.0
 
+    if state.live_reshape_face and len(active_pins) >= 4:
+        from maya_geotracker import face_reshape
+        if face_reshape.is_reshapable_mesh(state.mesh_transform):
+            ok, mean_err, _msg = face_reshape.solve_reshape_from_pins(
+                multi_frame=False, keyframe=keyframe or state.auto_keyframe
+            )
+            return ok, mean_err
+
     view = camera_utils.get_view_for_camera(state.camera_transform)
     K, _w, _h = camera_utils.get_viewport_intrinsics(view)
 

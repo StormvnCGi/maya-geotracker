@@ -26,6 +26,7 @@ from maya_geotracker import (
     exporter,
     mask_painter,
     face_tracker,
+    face_reshape,
 )
 
 
@@ -52,6 +53,12 @@ FACE_DAMPING_OPTIONS = [
     ("Smooth (Low Jitter)", 0.85, 0.25),
 ]
 
+RESHAPE_RIGIDITY_OPTIONS = [
+    ("Flexible (Max Pin Fit)", 1.8),
+    ("Balanced (Default)", 3.5),
+    ("Strict Anatomy", 6.5),
+]
+
 LENS_PRESETS = [
     ("No Distortion (Standard 35-85mm)", 0.0, 0.0),
     ("Slight Wide (24-28mm)", -0.04, 0.0),
@@ -69,7 +76,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.9"
+    WINDOW_TITLE = "Maya GeoTracker v0.9.1"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -606,15 +613,57 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     def _build_facetrack_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        layout.setSpacing(8)
-        layout.setContentsMargins(8, 10, 8, 10)
+        layout.setSpacing(7)
+        layout.setContentsMargins(8, 8, 8, 8)
 
-        # --- 1. BlendShape Setup ---
-        bs_grp = QtWidgets.QGroupBox("1. BlendShape Setup (FACS / Facial Expressions)")
+        # --- 1. Reshape Face (KeenTools FaceBuilder 3DMM) ---
+        rs_grp = QtWidgets.QGroupBox("1. Reshape Face (FaceBuilder 3DMM Shape Fitting)")
+        rsl = QtWidgets.QVBoxLayout(rs_grp)
+        rsl.setSpacing(5)
+        rs_desc = QtWidgets.QLabel(
+            "Pin eyes, nose, lips, chin or jaw on 1 or multiple angles (e.g. front + side profile), "
+            "then Reshape to morph Head / Face Mask anatomy to match the actor cleanly."
+        )
+        rs_desc.setWordWrap(True)
+        rs_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        rsl.addWidget(rs_desc)
+
+        rs_opt_row = QtWidgets.QHBoxLayout()
+        self.live_reshape_cb = QtWidgets.QCheckBox("Live Reshape on Pin Drag (4+ pins)")
+        self.live_reshape_cb.setChecked(self.state.live_reshape_face)
+        self.reshape_status_lbl = QtWidgets.QLabel("Neutral")
+        self.reshape_status_lbl.setStyleSheet("color: #7fd4ff; font-weight: bold;")
+        rs_opt_row.addWidget(self.live_reshape_cb, 1)
+        rs_opt_row.addWidget(self.reshape_status_lbl)
+        rsl.addLayout(rs_opt_row)
+
+        rs_rig_row = QtWidgets.QHBoxLayout()
+        rs_rig_row.addWidget(QtWidgets.QLabel("Rigidity:"))
+        self.reshape_rigidity_combo = QtWidgets.QComboBox()
+        for label, r_val in RESHAPE_RIGIDITY_OPTIONS:
+            self.reshape_rigidity_combo.addItem(label, r_val)
+        self.reshape_rigidity_combo.setCurrentIndex(1)
+        rs_rig_row.addWidget(self.reshape_rigidity_combo, 1)
+        rsl.addLayout(rs_rig_row)
+
+        rs_btn_row = QtWidgets.QHBoxLayout()
+        self.reshape_face_btn = QtWidgets.QPushButton("Reshape Face from Pins (Multi-Angle)")
+        self.reshape_face_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
+        self.reshape_face_btn.setMinimumHeight(28)
+        self.reset_shape_btn = QtWidgets.QPushButton("Reset Shape")
+        self.reset_shape_btn.setMinimumHeight(28)
+        rs_btn_row.addWidget(self.reshape_face_btn, 1)
+        rs_btn_row.addWidget(self.reset_shape_btn)
+        rsl.addLayout(rs_btn_row)
+        layout.addWidget(rs_grp)
+
+        # --- 2. BlendShape Setup ---
+        bs_grp = QtWidgets.QGroupBox("2. BlendShape Setup (FACS / Facial Expressions)")
         bl = QtWidgets.QVBoxLayout(bs_grp)
+        bl.setSpacing(5)
         bs_desc = QtWidgets.QLabel(
-            "Track facial expressions (jaw open, smile, blinks, brows) on top of rigid head tracking. "
-            "Use your own BlendShape rig or generate 13 anatomical FACS targets in 1 click."
+            "Track facial expressions on top of rigid head tracking. "
+            "Use your own BlendShape rig or attach 17 Light-Stage FACS targets in 1 click."
         )
         bs_desc.setWordWrap(True)
         bs_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
@@ -632,14 +681,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         bs_row.addWidget(self.detect_bs_btn)
         bl.addLayout(bs_row)
         bl.addWidget(self.auto_bs_btn)
-        layout.addWidget(bs_grp)
 
-        # --- 2. Active Expression Targets ---
-        tgt_grp = QtWidgets.QGroupBox("2. Active Expression Targets")
-        tl = QtWidgets.QVBoxLayout(tgt_grp)
         self.bs_targets_list = QtWidgets.QListWidget()
-        self.bs_targets_list.setMaximumHeight(145)
-        tl.addWidget(self.bs_targets_list)
+        self.bs_targets_list.setMaximumHeight(110)
+        bl.addWidget(self.bs_targets_list)
 
         tgt_btns = QtWidgets.QHBoxLayout()
         self.bs_all_btn = QtWidgets.QPushButton("Select All")
@@ -650,8 +695,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         tgt_btns.addWidget(self.bs_none_btn)
         tgt_btns.addStretch()
         tgt_btns.addWidget(self.bs_count_lbl)
-        tl.addLayout(tgt_btns)
-        layout.addWidget(tgt_grp)
+        bl.addLayout(tgt_btns)
+        layout.addWidget(bs_grp)
 
         # --- 3. Track & Smooth Expressions ---
         run_grp = QtWidgets.QGroupBox("3. Track & Smooth Facial Expressions")
@@ -904,6 +949,11 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.analyze_btn.clicked.connect(self._on_analyze_shot)
         self.clear_cache_btn.clicked.connect(self._on_clear_cache)
 
+        self.live_reshape_cb.toggled.connect(self._on_live_reshape_toggled)
+        self.reshape_rigidity_combo.currentIndexChanged.connect(self._on_reshape_rigidity_changed)
+        self.reshape_face_btn.clicked.connect(self._on_reshape_face)
+        self.reset_shape_btn.clicked.connect(self._on_reset_face_shape)
+
         self.detect_bs_btn.clicked.connect(self._on_detect_blendshapes)
         self.auto_bs_btn.clicked.connect(self._on_create_auto_blendshapes)
         self.bs_targets_list.itemChanged.connect(self._on_bs_target_item_changed)
@@ -1128,6 +1178,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.mesh_transform = mesh
         self.state.blendshape_node = ""
         self.state.blendshape_targets = []
+        self.state.identity_coeffs = []
         self._on_display_changed()
         self.state.last_status = f"Created preset '{preset_name}' -> {mesh} in front of {cam}."
         self.state.notify()
@@ -1744,6 +1795,32 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     # Deformable BlendShape FaceTrack Handlers (v0.9)
     # ------------------------------------------------------------------
 
+    def _on_live_reshape_toggled(self, checked: bool):
+        self.state.live_reshape_face = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Live Reshape on Pin Drag " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
+
+    def _on_reshape_rigidity_changed(self, idx: int):
+        rig = float(self.reshape_rigidity_combo.itemData(idx) or 3.5)
+        self.state.reshape_rigidity = rig
+        self.state.save_to_scene()
+
+    def _on_reshape_face(self):
+        rig = float(self.reshape_rigidity_combo.currentData() or self.state.reshape_rigidity or 3.5)
+        _ok, _err, msg = face_reshape.solve_reshape_from_pins(
+            multi_frame=True, rigidity=rig, keyframe=self.state.auto_keyframe
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_reset_face_shape(self):
+        _ok, msg = face_reshape.reset_face_shape(self.state.mesh_transform)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
     def _sync_blendshape_from_mesh(self, mesh_transform: str) -> None:
         nodes = face_tracker.find_blendshape_nodes(mesh_transform)
         if nodes:
@@ -1922,6 +1999,28 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.face_neutral_spin.blockSignals(True)
         self.face_neutral_spin.setValue(int(self.state.face_neutral_frame))
         self.face_neutral_spin.blockSignals(False)
+
+        self.live_reshape_cb.blockSignals(True)
+        self.live_reshape_cb.setChecked(bool(self.state.live_reshape_face))
+        self.live_reshape_cb.blockSignals(False)
+
+        self.reshape_rigidity_combo.blockSignals(True)
+        rig_idx = self.reshape_rigidity_combo.findData(float(self.state.reshape_rigidity))
+        if rig_idx >= 0:
+            self.reshape_rigidity_combo.setCurrentIndex(rig_idx)
+        self.reshape_rigidity_combo.blockSignals(False)
+
+        can_rs = face_reshape.is_reshapable_mesh(self.state.mesh_transform)
+        self.reshape_face_btn.setEnabled(can_rs)
+        self.reset_shape_btn.setEnabled(can_rs)
+        self.live_reshape_cb.setEnabled(can_rs)
+        if not can_rs:
+            self.reshape_status_lbl.setText("N/A (Use VFX Head/Mask)")
+        elif self.state.identity_coeffs:
+            b_norm = float(sum(v * v for v in self.state.identity_coeffs) ** 0.5)
+            self.reshape_status_lbl.setText(f"Reshaped (||b||={b_norm:.2f})")
+        else:
+            self.reshape_status_lbl.setText("Neutral")
 
     def _refresh_viewport(self):
         try:

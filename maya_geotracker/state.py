@@ -19,6 +19,8 @@ class Pin:
     pin_id: int
     local_pos: Tuple[float, float, float]  # 3D point in target mesh local space
     error_px: float = 0.0  # Last computed reprojection error in viewport pixels
+    tri_verts: Optional[Tuple[int, int, int]] = None
+    tri_bary: Optional[Tuple[float, float, float]] = None
 
 
 class GeoTrackerState:
@@ -61,12 +63,15 @@ class GeoTrackerState:
         # v0.8.0: Per-frame tracking confidence diagnostics: frame -> (inliers, total_features)
         self.frame_confidence: Dict[int, Tuple[int, int]] = {}
 
-        # v0.9.0: 4K Proxy Resolution, AE Export Scale, Deformable BlendShape FaceTrack
+        # v0.9.0: 4K Proxy Resolution, AE Export Scale, Deformable BlendShape FaceTrack & 3DMM Reshape
         self.track_proxy_max_dim: int = 1920
         self.ae_export_scale: float = 1.0
         self.blendshape_node: str = ""
         self.blendshape_targets: List[str] = []
         self.face_neutral_frame: int = 1
+        self.identity_coeffs: List[float] = []
+        self.live_reshape_face: bool = False
+        self.reshape_rigidity: float = 3.5
 
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
@@ -154,16 +159,36 @@ class GeoTrackerState:
             "target_node": target,
             "pose": pose,
             "next_pin_id": self._next_pin_id,
-            "pins": [Pin(p.pin_id, p.local_pos, p.error_px) for p in self.pins],
+            "pins": [
+                Pin(p.pin_id, p.local_pos, p.error_px, p.tri_verts, p.tri_bary)
+                for p in self.pins
+            ],
             "targets_by_frame": copy.deepcopy(self.targets_by_frame),
+            "identity_coeffs": list(self.identity_coeffs),
         }
 
     def _restore_snapshot(self, snap: dict) -> None:
-        self.pins = [Pin(p.pin_id, p.local_pos, p.error_px) for p in snap["pins"]]
+        self.pins = [
+            Pin(p.pin_id, p.local_pos, p.error_px, p.tri_verts, p.tri_bary)
+            for p in snap["pins"]
+        ]
         self.targets_by_frame = copy.deepcopy(snap["targets_by_frame"])
         self._next_pin_id = int(snap["next_pin_id"])
         self.active_pin_id = None
         self.hover_pin_id = None
+
+        prev_coeffs = list(self.identity_coeffs)
+        new_coeffs = list(snap.get("identity_coeffs", []))
+        if new_coeffs != prev_coeffs:
+            self.identity_coeffs = new_coeffs
+            if self.mesh_transform and cmds.objExists(self.mesh_transform):
+                try:
+                    from maya_geotracker import face_reshape
+                    face_reshape.apply_identity_coeffs(
+                        self.mesh_transform, new_coeffs, update_pins=False
+                    )
+                except Exception:
+                    pass
 
         target = snap.get("target_node") or self.active_target_node()
         pose = snap.get("pose")
@@ -314,17 +339,22 @@ class GeoTrackerState:
     # Scene Persistence (stores pins, masks, axis locks inside Maya .ma/.mb)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _pin_to_dict(p: Pin) -> dict:
+        d = {"pin_id": p.pin_id, "local_pos": list(p.local_pos)}
+        if p.tri_verts is not None and p.tri_bary is not None:
+            d["tri_verts"] = list(p.tri_verts)
+            d["tri_bary"] = list(p.tri_bary)
+        return d
+
     def to_dict(self) -> dict:
         return {
-            "version": 4,
+            "version": 5,
             "mesh_transform": self.mesh_transform,
             "camera_transform": self.camera_transform,
             "track_mode": self.track_mode,
             "next_pin_id": self._next_pin_id,
-            "pins": [
-                {"pin_id": p.pin_id, "local_pos": list(p.local_pos)}
-                for p in self.pins
-            ],
+            "pins": [self._pin_to_dict(p) for p in self.pins],
             "targets_by_frame": {
                 str(frame): {str(pid): list(xy) for pid, xy in tmap.items()}
                 for frame, tmap in self.targets_by_frame.items()
@@ -343,6 +373,9 @@ class GeoTrackerState:
             "blendshape_node": self.blendshape_node,
             "blendshape_targets": list(self.blendshape_targets),
             "face_neutral_frame": int(self.face_neutral_frame),
+            "identity_coeffs": [float(v) for v in self.identity_coeffs],
+            "live_reshape_face": bool(self.live_reshape_face),
+            "reshape_rigidity": float(self.reshape_rigidity),
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -353,17 +386,23 @@ class GeoTrackerState:
         mode = payload.get("track_mode", "object")
         self.track_mode = mode if mode in ("object", "camera") else "object"
 
-        self.pins = [
-            Pin(
-                pin_id=int(item["pin_id"]),
-                local_pos=(
-                    float(item["local_pos"][0]),
-                    float(item["local_pos"][1]),
-                    float(item["local_pos"][2]),
-                ),
+        loaded_pins: List[Pin] = []
+        for item in payload.get("pins", []):
+            tv = item.get("tri_verts")
+            tb = item.get("tri_bary")
+            loaded_pins.append(
+                Pin(
+                    pin_id=int(item["pin_id"]),
+                    local_pos=(
+                        float(item["local_pos"][0]),
+                        float(item["local_pos"][1]),
+                        float(item["local_pos"][2]),
+                    ),
+                    tri_verts=(int(tv[0]), int(tv[1]), int(tv[2])) if tv and len(tv) == 3 else None,
+                    tri_bary=(float(tb[0]), float(tb[1]), float(tb[2])) if tb and len(tb) == 3 else None,
+                )
             )
-            for item in payload.get("pins", [])
-        ]
+        self.pins = loaded_pins
         self.targets_by_frame = {}
         for f_str, tmap in payload.get("targets_by_frame", {}).items():
             f_int = int(f_str)
@@ -391,6 +430,10 @@ class GeoTrackerState:
         self.blendshape_node = bs_node if (bs_node and cmds.objExists(bs_node)) else ""
         self.blendshape_targets = [str(t) for t in payload.get("blendshape_targets", []) if t]
         self.face_neutral_frame = int(payload.get("face_neutral_frame", 1) if payload.get("face_neutral_frame") is not None else 1)
+        self.identity_coeffs = [float(v) for v in payload.get("identity_coeffs", [])]
+        self.live_reshape_face = bool(payload.get("live_reshape_face", False))
+        rig = float(payload.get("reshape_rigidity", 3.5) or 3.5)
+        self.reshape_rigidity = rig if rig > 0.0 else 3.5
 
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
@@ -422,6 +465,7 @@ class GeoTrackerState:
             or self.mask_2d_path
             or self.occlusion_meshes
             or self.blendshape_node
+            or self.identity_coeffs
         )
         node = self._get_or_create_storage_node(create=need_node)
         if not node or not cmds.objExists(node):
