@@ -10,6 +10,17 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 
 ---
 
+## Interactive Smart Select (AI) & Visual Auto-Roto Mask (`v0.9.4`)
+
+![Maya GeoTracker Smart Select AI & Interactive Auto-Roto](docs/smart_select_roto_v094.jpg)
+
+Isolate foreground actors, hands, phones, props, or studio green/blue screens **directly inside Maya** — zero external rotoscoping software required:
+- **Click-to-Select (`Smart Select (AI)` — MobileSAM ONNX):** Left-click **`+`** to include any object, right-click **`-`** to exclude unwanted areas, or drag a **Box** — AI cuts razor-sharp edges in **~30 ms/click** (with automatic `Auto-Fit` canvas, `Expand (px)`, and `+ Add Object` multi-target baking).
+- **Live Visual Tracking (`Track Back` / `Track Fwd` / `Track All`):** Watch the tracked mask and `+`/`-` pins update **live frame-by-frame**; hit **`Stop`** anytime on any frame to refine and resume tracking forward/backward, protected by anti-overflow & zero-dilation-creep stability guards.
+- **Built-in Mask Playback (`Space`) & 5-Mode Auto-Roto:** Scrub or loop playback right inside the Mask Painter, or run 1-click batch Auto-Roto across the shot with **`Hands / Skin`**, **`AI Person (PP-HumanSeg)`**, **`AI Foreground Object (U2-Net)`**, **`Green Screen (Chroma)`**, and **`Blue Screen (Chroma)`** (`<10 ms/frame`, auto-absorbs backdrop `+` markers).
+
+---
+
 ## Features
 - **Scene FPS & Gate Sync**: Built-in FPS selector (`24 / 25 / 29.97 / 30 / 50 / 60 fps`, default **25 fps**) that never shifts existing keyframes, plus a **Gate OK / Sync Gate!** checker to keep Camera Film Aperture & Render Resolution matched 1:1 to footage.
 - **1-Click Video (`.mp4`/`.mov`) or Image Sequence Auto-Camera**: Load a video file or image sequence to automatically extract frames (if video), match FPS & resolution, create a tracking camera, sync the timeline, and switch the active viewport.
@@ -21,7 +32,7 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 - **Persistent 3D Pins & Visual Pin Keyframes**: Pins ride along on the 3D mesh across frames; clickable `[F0] [F86] [F147]` pills in the UI and gold special ticks on Maya's Time Slider highlight every Pin Keyframe.
 - **1-Click Neural `Auto-Reshape Face` & FaceBuilder 3DMM (`v0.9.2 – v0.9.3` — `4. FaceTrack` Tab)**: Click **`Auto-Reshape (This Frame)`** or **`Auto-Reshape (Multi-Frame)`** to automatically detect 68 facial landmarks via **PFLD + YuNet** and jointly fit **Head (VFX Clean)** or **Face Mask (VFX Front)** across **30 static Identity modes + 17 FACS Expressions (`Fit Expressions`: open mouth, smile, blink)** in 1 click (or refine further with **Live Reshape on Pin Drag**, **Multi-Angle Pin Reshape**, **Rigidity**, and **Reset Shape** while keeping `Orig` anatomy clean).
 - **Deformable BlendShape Face Tracking (`v0.9` — `4. FaceTrack` Tab)**: Track facial expressions (`jawOpen`, smiles, frowns, pucker, brow lift/frown, eye blinks, cheek squint) over rigid head motion using Optical Flow + Soft-L1 BlendShape solver, or generate 13 anatomical FACS BlendShapes on `Head` / `Face Mask` in 1 click.
-- **SynthEyes-Style `Smart Select (AI)`, Mask Playback & 3-Mode Auto-Roto (`v0.9.4` — `2. Masks` Tab)**: Click **`LMB (+)` / `RMB (-)`** or **drag a Box** to isolate any object in real time (~30 ms/click) using **MobileSAM ONNX**, adjust **`Expand (px)`**, preview full sequences with the built-in **`Play / Pause (Space)` + Timeline Scrubber**, and run AI-guided **`Auto-Track Mask (All)`** or 1-click **`Hands / Skin`, `AI Person (PP-HumanSeg)`, `AI Foreground Object (U2-Net)`** across the whole shot.
+- **SynthEyes-Style `Smart Select (AI)`, Live Mask Playback & 5-Mode Auto-Roto (`v0.9.4` — `2. Masks` Tab)**: Isolate any object in real time (`LMB +` / `RMB -` / `Box`, ~30 ms/click) via **MobileSAM ONNX**, adjust **`Expand (px)`**, preview with **Auto-Fit** + **`Play / Pause (Space)` + Timeline Scrubber**, run live visual **`Track Back` / `Track Fwd` / `Track All`** (with instant `Stop`-and-resume & anti-overflow guards), or use 1-click **`Hands / Skin`, `AI Person (PP-HumanSeg)`, `AI Foreground Object (U2-Net)`, and `Green / Blue Screen (Chroma)`**.
 - **4K & Heavy Mesh (>20k Polys) Acceleration (`v0.9`)**: Selectable **Track Res** (`Auto 1080p (Fast 4K)`, `Full Native`, `720p`), cached mesh topology, vectorized 3D backface culling, and native BVH `autoUniformGridParams()` raycast acceleration.
 - **After Effects World Scale (`v0.9` — `6. Export` Tab)**: Export `.ma + null_*` scenes scaled by `1x / 10x / 50x / 100x` for compact After Effects 3D setups.
 - **Track Diagnostics & 3D Pin Locators (`v0.8`)**: Click **Jump Worst Frame** to locate the lowest-confidence tracked frame immediately, and generate **Live or World-Space Baked 3D Locators** at every Pin for FX/props/Nuke.
@@ -82,6 +93,7 @@ maya_geotracker.show()
 4. Bấm phím **`4`** (Wireframe), chỉnh thanh **`Wire Dim / Opacity`** khoảng 30%–50% cho dễ nhìn.
 5. Bấm **`Activate Pin Tool`** (nút xanh lá) → click kéo 4–6 Pin khớp mặt ở frame đầu → bấm **`Track Fwd >>`**.
 6. Nếu đoạn nào bị lệch, dừng ở frame đó kéo Pin chỉnh lại (sẽ hiện nút vàng ở mục `Pinned Frames` và vạch vàng trên Timeline Maya) → bấm **`Refine Between Pin Keys`** → cuối cùng bấm **`Smooth Track (Keep Pin Keys)`**.
+7. **Tạo Mask che khuất thông minh (`2. Masks` → `Paint 2D Mask & Auto-Roto...`):** Chọn **`Smart Select (AI)`**, click chuột trái **`+`** lên nhân vật/tay/đồ vật (chuột phải **`-`** để trừ vùng thừa hoặc kéo **Box**), bấm **`Track Fwd`** / **`Track All`** để xem mask tự bám trực tiếp từng frame (có thể bấm **`Stop`** sửa giữa chừng rồi track tiếp), hoặc dùng **`Green / Blue Screen (Chroma)`** để loại bỏ phông xanh trong <10 ms/frame. Bấm **`Space`** để Play kiểm tra rồi đóng về tab Track.
 
 ### Lưu ý khi gặp lỗi
 - **Báo `No module named 'cv2'`:** Kiểm tra xem thư mục `vendor/` đã nằm bên trong thư mục `maya-geotracker` chưa; nếu chưa, kéo lại `drag_drop_install.py` vào Viewport Maya (có kết nối Internet).
