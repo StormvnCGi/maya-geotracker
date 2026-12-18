@@ -47,7 +47,7 @@ https://github.com/user-attachments/assets/9c501306-c5e1-4a98-b095-c56efb312dc2
 
 ### 4. 3D FaceBuilder Reshape & BlendShape FaceTrack (`4. FaceTrack`)
 - **VFX Head/Face Presets & Custom Mesh Library**: Spawn hand-cleaned all-quad **Head (VFX Clean)** (`6,954` quads, hollow eyes/mouth/nostrils/ears) or **Face Mask (VFX Front)** (`4,496` quads) from USC-ICT **ICT-FaceKit** (MIT) with clean UVs, **17 FACS BlendShapes**, and **30 PCA Identity Modes** — plus **Hand**, **Car**, **Plane**, **Box**, **Cylinder**, or **`+Custom`** (`.obj`/`.fbx`/`.ma`/`.mb`).
-- **1-Click Neural `Auto-Face` & `Auto-Reshape`**: Align the head/face mesh onto 3/4 or low-light shots in 1 click via **YuNet** 5-point PnP, and fit actor identity + expressions in 1 click via **PFLD 68-landmark** **`Auto-Reshape (This Frame / Multi-Frame)`** (`Fit Expressions` for open mouth/smile/blink, **Live Reshape on Pin Drag**, **Rigidity**, and **Reset Shape**).
+- **1-Click Neural `Auto-Face` & FaceBuilder `Auto-Reshape`**: Align the head/face mesh onto 3/4 or low-light shots in 1 click via **YuNet** 5-point PnP, and fit actor anatomy in 1 click via **`256×256` MediaPipe Face Landmarker V2 (`478` dense landmarks, Apache-2.0)** + **Symmetric 3DMM PCA** + **Dynamic Sliding Occluding Contour** + **Symmetric Local Elastic Gaussian-RBF Deformation** (**`Lock Symmetry`**, optional **`Est. Focal`**, **`Fit Expressions`**, **Live Reshape on Pin Drag**, **Rigidity**, and **Reset Shape**).
 - **Deformable BlendShape Expression Tracking**: Track facial expressions (`jawOpen`, smiles, frowns, pucker, brow lift/frown, eye blinks, cheek squint) over rigid head motion, or generate 13 anatomical FACS BlendShapes in 1 click.
 
 ### 5. Clean Viewport Display (`5. Display`)
@@ -97,4 +97,4 @@ maya_geotracker.show()
 
 - **Autodesk Maya 2022 – 2026** (`PySide2` / `PySide6`, built-in `numpy`).
 - **Python packages** (auto-installed into `vendor/` by `drag_drop_install.py`): `opencv-python<4.12`, `scipy<1.15`, `onnxruntime<1.21`, `flatbuffers`.
-- **Bundled Open-Source Models (`assets/`)**: ICT-FaceKit (MIT), YuNet (MIT), PFLD (`OPENCV_ZOO_LICENSE.txt`), PP-HumanSeg (Apache-2.0), U2-Net-P (Apache-2.0), MobileSAM (Apache-2.0), XFeat (`DavideCatto/XFeat-ONNX` / `verlab/accelerated_features`, Apache-2.0), and SRT3D algorithm reference (MIT). See [AUTO_ROTO_LICENSES.txt](assets/AUTO_ROTO_LICENSES.txt) and [LICENSE](LICENSE).
+- **Bundled Open-Source Models (`assets/`)**: ICT-FaceKit (MIT), YuNet (MIT), MediaPipe Face Landmarker V2 (`478` pts, Apache-2.0), PFLD fallback (`OPENCV_ZOO_LICENSE.txt`), PP-HumanSeg (Apache-2.0), U2-Net-P (Apache-2.0), MobileSAM (Apache-2.0), XFeat (`DavideCatto/XFeat-ONNX` / `verlab/accelerated_features`, Apache-2.0), and SRT3D algorithm reference (MIT). See [AUTO_ROTO_LICENSES.txt](assets/AUTO_ROTO_LICENSES.txt) and [LICENSE](LICENSE).

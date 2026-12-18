@@ -1,13 +1,24 @@
-"""KeenTools FaceBuilder-style 3DMM Reshape Face Solver (ICT-FaceKit PCA Identity Fitting)."""
+"""KeenTools FaceBuilder-grade 3DMM + Symmetric Elastic Reshape Solver for Maya GeoTracker.
+
+Architecture:
+1. Dense 256x256 Neural Landmark Detector: Google MediaPipe Face Landmarker V2 ONNX (478 pts)
+   with upright eye-level affine cropping and PFLD 68-landmark fallback.
+2. Stage 1 — Eigenvalue-weighted Symmetric 3DMM PCA + Optional Joint Focal Length + Clean
+   Identity/Expression Separation (heavy prior prevents expression leakage on neutral faces).
+3. Stage 2 — Dynamic Sliding Occluding Contour re-binding for 3/4 and profile angles.
+4. Stage 3 — Symmetric Multi-View Local Elastic Gaussian-RBF Surface Deformation so pins and
+   landmarks hug individual cheekbones, nose bridges, jaws, and eyelids without twisting anatomy.
+"""
 
 import json
 import math
 import os
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import cv2
 from scipy.optimize import least_squares
+from scipy.spatial import cKDTree
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om2
@@ -17,12 +28,15 @@ import maya_geotracker.state as state_mod
 from maya_geotracker import camera_utils, mesh_presets, tracker
 
 
-# Cached raw archive: (neutral_verts (N_full, 3) float64, deltas (K, N_full, 3) float64, lm68_vert_ids (68,))
+# Caches
 _IDENTITY_ARCHIVE_CACHE: Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]] = None
 _FACS_ARCHIVE_CACHE: Optional[Tuple[List[str], np.ndarray]] = None
+_MP468_ARCHIVE_CACHE: Optional[Dict[str, np.ndarray]] = None
 _PFLD_NET_CACHE = None
+_MP478_SESSION_CACHE = None
+_SYM_MAP_CACHE: Dict[Tuple[int, str], np.ndarray] = {}
 
-# Official WFLW 98-point -> Multi-PIE / iBUG 68-point mapping
+# Official WFLW 98-point -> Multi-PIE / iBUG 68-point mapping (PFLD fallback)
 _WFLW_98_TO_IBUG_68 = [
     0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32,
     33, 34, 35, 36, 37, 42, 43, 44, 45, 46,
@@ -32,6 +46,10 @@ _WFLW_98_TO_IBUG_68 = [
     88, 89, 90, 91, 92, 93, 94, 95,
 ]
 
+
+# ---------------------------------------------------------------------------
+# Archive & Topology Helpers
+# ---------------------------------------------------------------------------
 
 def _get_identity_archive() -> Tuple[np.ndarray, np.ndarray]:
     global _IDENTITY_ARCHIVE_CACHE
@@ -51,6 +69,21 @@ def _get_identity_archive() -> Tuple[np.ndarray, np.ndarray]:
 def _get_lm68_ids_full() -> Optional[np.ndarray]:
     _get_identity_archive()
     return _IDENTITY_ARCHIVE_CACHE[2] if _IDENTITY_ARCHIVE_CACHE is not None else None
+
+
+def _get_mp468_archive() -> Optional[Dict[str, np.ndarray]]:
+    global _MP468_ARCHIVE_CACHE
+    if _MP468_ARCHIVE_CACHE is not None:
+        return _MP468_ARCHIVE_CACHE
+    npz_path = mesh_presets.ICT_MP468_MAP_NPZ
+    if not os.path.isfile(npz_path):
+        return None
+    try:
+        with np.load(npz_path, allow_pickle=False) as data:
+            _MP468_ARCHIVE_CACHE = {k: np.asarray(data[k]) for k in data.files}
+        return _MP468_ARCHIVE_CACHE
+    except Exception:
+        return None
 
 
 def _find_editable_mesh_shape(mesh_transform: str) -> str:
@@ -74,6 +107,18 @@ def _get_mesh_vertex_count(mesh_transform: str) -> int:
     return int(om2.MFnMesh(dag).numVertices)
 
 
+def _get_source_vert_map(mesh_transform: str, n_v: int, n_full: int) -> Optional[List[int]]:
+    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
+        try:
+            raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
+            vmap = json.loads(raw)
+            if isinstance(vmap, list) and len(vmap) == n_v and max(vmap) < n_full:
+                return [int(v) for v in vmap]
+        except Exception:
+            pass
+    return None
+
+
 def is_reshapable_mesh(mesh_transform: str) -> bool:
     """Return True if `mesh_transform` matches ICT-FaceKit Head or Face Mask topology."""
     if not mesh_transform or not cmds.objExists(mesh_transform):
@@ -86,14 +131,8 @@ def is_reshapable_mesh(mesh_transform: str) -> bool:
     except Exception:
         return False
 
-    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
-        try:
-            raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
-            vmap = json.loads(raw)
-            if isinstance(vmap, list) and len(vmap) == n_v and max(vmap) < len(neutral):
-                return True
-        except Exception:
-            pass
+    if _get_source_vert_map(mesh_transform, n_v, len(neutral)) is not None:
+        return True
 
     preset_id = ""
     if cmds.attributeQuery(mesh_presets.PRESET_ID_ATTR, node=mesh_transform, exists=True):
@@ -105,23 +144,50 @@ def load_identity_basis(mesh_transform: str) -> Tuple[np.ndarray, np.ndarray]:
     """Return (V_neutral (N, 3), basis (K, N, 3)) matching `mesh_transform`'s local vertex space."""
     neutral_full, deltas_full = _get_identity_archive()
     n_v = _get_mesh_vertex_count(mesh_transform)
+    vmap = _get_source_vert_map(mesh_transform, n_v, len(neutral_full))
 
-    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
-        raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
-        vmap = json.loads(raw)
-        if isinstance(vmap, list) and len(vmap) == n_v and max(vmap) < len(neutral_full):
-            sub_neutral = neutral_full[vmap].copy()
-            bmin = sub_neutral.min(axis=0)
-            bmax = sub_neutral.max(axis=0)
-            sub_neutral -= 0.5 * (bmin + bmax)
-            sub_deltas = deltas_full[:, vmap, :].copy()
-            return sub_neutral, sub_deltas
+    if vmap is not None:
+        sub_neutral = neutral_full[vmap].copy()
+        bmin = sub_neutral.min(axis=0)
+        bmax = sub_neutral.max(axis=0)
+        sub_neutral -= 0.5 * (bmin + bmax)
+        sub_deltas = deltas_full[:, vmap, :].copy()
+        return sub_neutral, sub_deltas
 
     if n_v != len(neutral_full):
         raise RuntimeError(
             f"Mesh '{mesh_transform}' ({n_v} verts) does not match ICT-FaceKit topology ({len(neutral_full)} verts)."
         )
     return neutral_full.copy(), deltas_full.copy()
+
+
+def get_symmetry_vert_map(mesh_transform: str) -> np.ndarray:
+    """Return `(N_v,)` left-right mirror vertex index array in `mesh_transform`'s vertex layout."""
+    neutral_full, _deltas_full = _get_identity_archive()
+    n_v = _get_mesh_vertex_count(mesh_transform)
+    vmap = _get_source_vert_map(mesh_transform, n_v, len(neutral_full))
+    cache_key = (n_v, "sub" if vmap is not None else "full")
+    cached = _SYM_MAP_CACHE.get(cache_key)
+    if cached is not None and len(cached) == n_v:
+        return cached
+
+    arch = _get_mp468_archive()
+    if arch is not None and "sym_vert_map" in arch and len(arch["sym_vert_map"]) == len(neutral_full):
+        sym_full = np.asarray(arch["sym_vert_map"], dtype=np.int32)
+    else:
+        v_mir = neutral_full.copy()
+        v_mir[:, 0] = -v_mir[:, 0]
+        _d, idxs = cKDTree(neutral_full).query(v_mir)
+        sym_full = np.asarray(idxs, dtype=np.int32)
+
+    if vmap is not None:
+        orig_to_sub = {ov: i for i, ov in enumerate(vmap)}
+        sym_sub = np.array([orig_to_sub.get(int(sym_full[ov]), i) for i, ov in enumerate(vmap)], dtype=np.int32)
+        _SYM_MAP_CACHE[cache_key] = sym_sub
+        return sym_sub
+
+    _SYM_MAP_CACHE[cache_key] = sym_full
+    return sym_full
 
 
 def _get_facs_archive() -> Optional[Tuple[List[str], np.ndarray]]:
@@ -148,16 +214,10 @@ def load_expression_basis(mesh_transform: str) -> Optional[Tuple[List[str], np.n
         return None
     t_names, deltas_full = arch
     n_v = _get_mesh_vertex_count(mesh_transform)
+    vmap = _get_source_vert_map(mesh_transform, n_v, deltas_full.shape[1])
 
-    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
-        try:
-            raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
-            vmap = json.loads(raw)
-            if isinstance(vmap, list) and len(vmap) == n_v and max(vmap) < deltas_full.shape[1]:
-                return list(t_names), deltas_full[:, vmap, :].copy()
-        except Exception:
-            return None
-
+    if vmap is not None:
+        return list(t_names), deltas_full[:, vmap, :].copy()
     if n_v == deltas_full.shape[1]:
         return list(t_names), deltas_full.copy()
     return None
@@ -233,6 +293,10 @@ def _format_top_expressions(
         return ""
     return ", ".join(f"{name}={val:.2f}" for val, name in pairs[:max_items])
 
+
+# ---------------------------------------------------------------------------
+# Pin Surface Binding & Combined (PCA + Symmetric RBF Elastic) Mesh Apply
+# ---------------------------------------------------------------------------
 
 def _closest_point_barycentric_on_triangle(
     pt: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
@@ -322,7 +386,7 @@ def bind_pins_to_surface(mesh_transform: str, pins: List["state_mod.Pin"]) -> No
 
 
 def sync_pins_to_evaluated_mesh(mesh_transform: str) -> None:
-    """Refresh Pin `local_pos` to match current evaluated (Identity + BlendShape) vertex positions."""
+    """Refresh Pin `local_pos` to match current evaluated (Identity + Elastic + BlendShape) vertices."""
     if not mesh_transform or not cmds.objExists(mesh_transform):
         return
     try:
@@ -345,12 +409,40 @@ def sync_pins_to_evaluated_mesh(mesh_transform: str) -> None:
                 pin.local_pos = (float(p_new[0]), float(p_new[1]), float(p_new[2]))
 
 
-def apply_identity_coeffs(
+def eval_local_rbf_deltas(
+    points_neutral: np.ndarray,
+    handles: Optional[List[dict]],
+    max_disp: Optional[float] = None,
+) -> np.ndarray:
+    """Evaluate smooth Gaussian RBF elastic deformation at `points_neutral (N, 3)`."""
+    if not handles or len(points_neutral) == 0:
+        return np.zeros((len(points_neutral), 3), dtype=np.float64)
+
+    centers = np.array([h["pos"] for h in handles], dtype=np.float64)
+    weights = np.array([h["w"] for h in handles], dtype=np.float64)
+    sigmas = np.maximum(1e-3, np.array([float(h.get("sigma", 1.8)) for h in handles], dtype=np.float64))
+
+    diff = points_neutral[:, None, :] - centers[None, :, :]
+    dist2 = np.sum(diff * diff, axis=2)
+    phi = np.exp(-0.5 * dist2 / (sigmas[None, :] ** 2))
+    delta = phi @ weights
+
+    if max_disp is not None and max_disp > 0.0:
+        norms = np.linalg.norm(delta, axis=1)
+        over = norms > float(max_disp)
+        if np.any(over):
+            delta[over] *= (float(max_disp) / norms[over])[:, None]
+    return delta
+
+
+def apply_face_shape(
     mesh_transform: str,
-    coeffs: List[float],
+    coeffs: Optional[List[float]],
+    local_handles: Optional[List[dict]] = None,
+    lock_symmetry: bool = True,
     update_pins: bool = True,
 ) -> bool:
-    """Apply PCA identity coefficients `coeffs` onto `mesh_transform` (deformer-safe)."""
+    """Apply combined 3DMM PCA `coeffs` + symmetric Gaussian RBF `local_handles` onto mesh (deformer-safe)."""
     if not is_reshapable_mesh(mesh_transform):
         return False
     V_neutral, basis = load_identity_basis(mesh_transform)
@@ -361,7 +453,18 @@ def apply_identity_coeffs(
         n_copy = min(k_cnt, len(coeffs))
         beta[:n_copy] = np.asarray(coeffs[:n_copy], dtype=np.float64)
 
-    V_new = V_neutral + np.tensordot(beta, basis, axes=(0, 0))
+    face_h = max(1.0, float(V_neutral[:, 1].max() - V_neutral[:, 1].min()))
+    delta_pca = np.tensordot(beta, basis, axes=(0, 0))
+    delta_loc = eval_local_rbf_deltas(V_neutral, local_handles, max_disp=0.10 * face_h)
+    delta = delta_pca + delta_loc
+
+    if lock_symmetry:
+        sym_map = get_symmetry_vert_map(mesh_transform)
+        delta_mir = delta[sym_map].copy()
+        delta_mir[:, 0] = -delta_mir[:, 0]
+        delta = 0.5 * (delta + delta_mir)
+
+    V_new = V_neutral + delta
 
     shape = _find_editable_mesh_shape(mesh_transform)
     dag = camera_utils.get_dag_path(shape)
@@ -379,17 +482,671 @@ def apply_identity_coeffs(
 
     if update_pins:
         sync_pins_to_evaluated_mesh(mesh_transform)
-
     return True
 
+
+def apply_identity_coeffs(
+    mesh_transform: str,
+    coeffs: List[float],
+    update_pins: bool = True,
+) -> bool:
+    """Backward-compatible wrapper applying PCA `coeffs` + active state local elastic handles."""
+    state = state_mod.GeoTrackerState.instance()
+    return apply_face_shape(
+        mesh_transform,
+        coeffs,
+        local_handles=state.local_reshape_handles,
+        lock_symmetry=bool(getattr(state, "reshape_lock_symmetry", True)),
+        update_pins=update_pins,
+    )
+
+
+def reset_face_shape(mesh_transform: str) -> Tuple[bool, str]:
+    """Restore neutral ICT-FaceKit identity shape (beta = 0, no local elastic handles) preserving Pins."""
+    if not is_reshapable_mesh(mesh_transform):
+        return False, "Active mesh is not a reshapable ICT-FaceKit Head or Face Mask."
+
+    state = state_mod.GeoTrackerState.instance()
+    state.push_undo()
+    bind_pins_to_surface(mesh_transform, state.pins)
+    state.identity_coeffs = []
+    state.local_reshape_handles = []
+    apply_face_shape(
+        mesh_transform,
+        [],
+        local_handles=[],
+        lock_symmetry=bool(getattr(state, "reshape_lock_symmetry", True)),
+        update_pins=True,
+    )
+    state.last_status = f"Reset '{mesh_transform}' back to neutral ICT-FaceKit shape."
+    state.save_to_scene()
+    state.notify()
+    return True, state.last_status
+
+
+# ---------------------------------------------------------------------------
+# Dense Landmark Detection (MediaPipe 478 V2 256x256 + PFLD 68 fallback)
+# ---------------------------------------------------------------------------
+
+def _get_pfld_net():
+    global _PFLD_NET_CACHE
+    if _PFLD_NET_CACHE is not None:
+        return _PFLD_NET_CACHE
+    if not os.path.isfile(mesh_presets.PFLD_ONNX):
+        return None
+    net = cv2.dnn.readNetFromONNX(mesh_presets.PFLD_ONNX)
+    _PFLD_NET_CACHE = net
+    return net
+
+
+def _get_mp478_session():
+    global _MP478_SESSION_CACHE
+    if _MP478_SESSION_CACHE is not None:
+        return _MP478_SESSION_CACHE
+    if not os.path.isfile(mesh_presets.MEDIAPIPE_FACE_ONNX):
+        return None
+    try:
+        import onnxruntime as ort
+        _MP478_SESSION_CACHE = ort.InferenceSession(
+            mesh_presets.MEDIAPIPE_FACE_ONNX, providers=["CPUExecutionProvider"]
+        )
+        return _MP478_SESSION_CACHE
+    except Exception:
+        return None
+
+
+def detect_dense_landmarks_2d(
+    bgr_img: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray, str]]:
+    """Detect face via YuNet and extract 478 upright MediaPipe V2 landmarks (or PFLD 68 fallback)."""
+    from maya_geotracker import face_align
+
+    yh = face_align._detect_face_yunet(bgr_img)
+    if yh is None:
+        return None
+    bbox, lm5_2d, _score = yh
+    bx, by, bw, bh = bbox
+
+    sess = _get_mp478_session()
+    if sess is not None:
+        try:
+            r_eye = lm5_2d[0]
+            l_eye = lm5_2d[1]
+            roll_deg = float(np.degrees(np.arctan2(l_eye[1] - r_eye[1], l_eye[0] - r_eye[0])))
+            cx = float(bx) + 0.50 * float(bw)
+            cy = float(by) + 0.52 * float(bh)
+            side = max(32.0, float(max(bw, bh)) * 1.48)
+            M = cv2.getRotationMatrix2D((cx, cy), roll_deg, 256.0 / side)
+            M[0, 2] += 128.0 - cx
+            M[1, 2] += 128.0 - cy
+
+            crop = cv2.warpAffine(
+                bgr_img, M, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            )
+            if float(np.mean(crop)) < 50.0:
+                lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+                l_ch, a_ch, b_ch = cv2.split(lab)
+                l_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
+                crop_in = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+            else:
+                crop_in = crop
+
+            rgb = cv2.cvtColor(crop_in, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+            inp_name = sess.get_inputs()[0].name
+            outs = sess.run(None, {inp_name: rgb[None, ...]})
+            coord_out = outs[0].reshape(-1, 3).astype(np.float64)
+            presence_ok = True
+            if len(outs) > 1 and outs[1].size == 1:
+                logit = float(np.asarray(outs[1]).reshape(-1)[0])
+                prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
+                presence_ok = prob > 0.72
+
+            if presence_ok and len(coord_out) >= 468:
+                M_inv = cv2.invertAffineTransform(M)
+                pts_xy = (coord_out[:, :2] @ M_inv[:, :2].T) + M_inv[:, 2]
+                return bbox, pts_xy, lm5_2d, "MP478"
+        except Exception:
+            pass
+
+    pfld = detect_68_landmarks_2d(bgr_img)
+    if pfld is not None:
+        return pfld[0], pfld[1], pfld[2], "PFLD68"
+    return None
+
+
+def detect_68_landmarks_2d(
+    bgr_img: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray]]:
+    """Detect face via YuNet and extract 68 Multi-PIE 2D landmarks via PFLD ONNX."""
+    from maya_geotracker import face_align
+
+    yh = face_align._detect_face_yunet(bgr_img)
+    if yh is None:
+        return None
+    bbox, lm5_2d, _score = yh
+    net = _get_pfld_net()
+    if net is None:
+        return None
+
+    bx, by, bw, bh = bbox
+    side = max(16, int(round(max(bw, bh) * 1.25)))
+    cx = int(round(bx + bw * 0.5))
+    cy = int(round(by + bh * 0.54))
+    x0, y0 = cx - side // 2, cy - side // 2
+    x1, y1 = x0 + side, y0 + side
+
+    img_h, img_w = bgr_img.shape[:2]
+    pad_l = max(0, -x0)
+    pad_t = max(0, -y0)
+    pad_r = max(0, x1 - img_w)
+    pad_b = max(0, y1 - img_h)
+    crop = bgr_img[max(0, y0):min(img_h, y1), max(0, x0):min(img_w, x1)]
+    if crop.size == 0:
+        return None
+    if pad_l or pad_t or pad_r or pad_b:
+        crop = cv2.copyMakeBorder(crop, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+
+    if float(np.mean(crop)) < 50.0:
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        l_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
+        crop_in = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    else:
+        crop_in = crop
+
+    blob = cv2.dnn.blobFromImage(
+        crop_in, scalefactor=1.0 / 255.0, size=(112, 112), mean=(0, 0, 0), swapRB=True, crop=False
+    )
+    net.setInput(blob)
+    out_names = net.getUnconnectedOutLayersNames()
+    outs = net.forward(out_names)
+    coord_arr = min(outs, key=lambda a: abs(a.size - 196) if a.size in (136, 196) else 10**9).flatten()
+
+    pts_norm = coord_arr.reshape(-1, 2).astype(np.float64)
+    if len(pts_norm) == 98:
+        pts68_norm = pts_norm[_WFLW_98_TO_IBUG_68]
+    else:
+        pts68_norm = pts_norm[:68]
+
+    pts68_img = np.column_stack([
+        float(x0) + pts68_norm[:, 0] * float(side),
+        float(y0) + pts68_norm[:, 1] * float(side),
+    ])
+    return bbox, pts68_img, lm5_2d
+
+
+def get_mesh_68_landmark_indices(mesh_transform: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (lm_slot_indices (M,), mesh_vert_indices (M,)) for ICT Head or Face Mask."""
+    lm68_full = _get_lm68_ids_full()
+    if lm68_full is None or len(lm68_full) != 68:
+        raise RuntimeError("Missing 68-landmark vertex map in ict_vfx_head_identity.npz.")
+
+    n_v = _get_mesh_vertex_count(mesh_transform)
+    neutral_full, _ = _get_identity_archive()
+    vmap = _get_source_vert_map(mesh_transform, n_v, len(neutral_full))
+    if vmap is not None:
+        orig_to_sub = {ov: nv for nv, ov in enumerate(vmap)}
+        slots = []
+        m_verts = []
+        for slot_idx, orig_vid in enumerate(lm68_full):
+            sub_vid = orig_to_sub.get(int(orig_vid))
+            if sub_vid is not None:
+                slots.append(slot_idx)
+                m_verts.append(sub_vid)
+        return np.array(slots, dtype=np.int32), np.array(m_verts, dtype=np.int32)
+
+    return np.arange(68, dtype=np.int32), lm68_full.astype(np.int32)
+
+
+def _get_mesh_dense_landmark_mapping(mesh_transform: str) -> Optional[dict]:
+    """Return barycentric surface mapping for dense MediaPipe 468 landmarks onto `mesh_transform`."""
+    arch = _get_mp468_archive()
+    if arch is None:
+        return None
+
+    neutral_full, _ = _get_identity_archive()
+    n_v = _get_mesh_vertex_count(mesh_transform)
+    vmap = _get_source_vert_map(mesh_transform, n_v, len(neutral_full))
+    orig_to_sub = {ov: nv for nv, ov in enumerate(vmap)} if vmap is not None else None
+
+    tv_full = arch["tri_verts"]
+    tb_full = arch["tri_bary"]
+    mp_ids = arch["mp_indices"]
+    wts = arch["weights"]
+    is_c = arch["is_contour"]
+    is_il = arch["is_inner_lip"]
+    is_ex = arch["is_expr_sens"]
+    cands_full = arch["contour_cand_verts"]
+
+    keep_rows = []
+    tri_verts_out = []
+    for i, row in enumerate(tv_full):
+        if orig_to_sub is not None:
+            s0 = orig_to_sub.get(int(row[0]))
+            s1 = orig_to_sub.get(int(row[1]))
+            s2 = orig_to_sub.get(int(row[2]))
+            if s0 is None or s1 is None or s2 is None:
+                continue
+            tri_verts_out.append([s0, s1, s2])
+        else:
+            tri_verts_out.append([int(row[0]), int(row[1]), int(row[2])])
+        keep_rows.append(i)
+
+    if len(keep_rows) < 24:
+        return None
+
+    idx_arr = np.array(keep_rows, dtype=np.int32)
+    if orig_to_sub is not None:
+        cands_out = np.array([orig_to_sub[int(v)] for v in cands_full if int(v) in orig_to_sub], dtype=np.int32)
+    else:
+        cands_out = np.asarray(cands_full, dtype=np.int32)
+
+    return {
+        "mp_indices": mp_ids[idx_arr],
+        "tri_verts": np.array(tri_verts_out, dtype=np.int32),
+        "tri_bary": tb_full[idx_arr].astype(np.float64),
+        "weights": wts[idx_arr].astype(np.float64),
+        "is_contour": is_c[idx_arr].astype(bool),
+        "is_inner_lip": is_il[idx_arr].astype(bool),
+        "is_expr_sens": is_ex[idx_arr].astype(bool),
+        "contour_cand_verts": cands_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Internal Solvers: Symmetry, Focal Update, Sliding Contours & Local Elastic RBF
+# ---------------------------------------------------------------------------
+
+def _symmetrize_pca_basis(
+    basis: np.ndarray,
+    sym_map: np.ndarray,
+) -> np.ndarray:
+    """Return left-right mirrored-average PCA basis `(K, N_v, 3)`."""
+    basis_mir = basis[:, sym_map, :].copy()
+    basis_mir[:, :, 0] = -basis_mir[:, :, 0]
+    return 0.5 * (basis + basis_mir)
+
+
+def _apply_focal_scale_to_camera_and_rays(
+    cam_transform: str,
+    f_scale: float,
+    state: "state_mod.GeoTrackerState",
+) -> None:
+    """Scale `cameraShape.focalLength` by `f_scale` and keep all stored pin rays consistent."""
+    if abs(f_scale - 1.0) <= 1e-4:
+        return
+    cam_shapes = cmds.listRelatives(cam_transform, shapes=True, type="camera") or []
+    if not cam_shapes:
+        return
+    old_fl = float(cmds.getAttr(f"{cam_shapes[0]}.focalLength"))
+    new_fl = float(np.clip(old_fl * float(f_scale), 18.0, 200.0))
+    actual_scale = new_fl / max(1e-4, old_fl)
+    cmds.setAttr(f"{cam_shapes[0]}.focalLength", new_fl)
+    for _f, tmap in state.targets_by_frame.items():
+        for pid, (rx, ry) in list(tmap.items()):
+            tmap[pid] = (float(rx) / actual_scale, float(ry) / actual_scale)
+
+
+def _compute_smooth_vertex_normals(V: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    v0 = V[tris[:, 0]]
+    v1 = V[tris[:, 1]]
+    v2 = V[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    vn = np.zeros_like(V)
+    np.add.at(vn, tris[:, 0], fn)
+    np.add.at(vn, tris[:, 1], fn)
+    np.add.at(vn, tris[:, 2], fn)
+    norms = np.linalg.norm(vn, axis=1, keepdims=True)
+    return vn / np.maximum(norms, 1e-8)
+
+
+def _get_mesh_triangles_np(mesh_transform: str) -> np.ndarray:
+    shape = _find_editable_mesh_shape(mesh_transform)
+    dag = camera_utils.get_dag_path(shape)
+    fn_mesh = om2.MFnMesh(dag)
+    _cnts, tri_verts = fn_mesh.getTriangles()
+    return np.asarray(tri_verts, dtype=np.int32).reshape(-1, 3)
+
+
+def _update_sliding_contour_targets(
+    V_cur_unscaled: np.ndarray,
+    V_neutral: np.ndarray,
+    basis_eff: np.ndarray,
+    scale: np.ndarray,
+    tris_mesh: np.ndarray,
+    contour_cand_verts: np.ndarray,
+    p0_base: np.ndarray,
+    d_base: np.ndarray,
+    is_contour: np.ndarray,
+    frame_obs: List[dict],
+    rvecs: List[np.ndarray],
+    tvecs: List[np.ndarray],
+    K_list: List[np.ndarray],
+    dist_coeffs: Optional[np.ndarray],
+    lm_ref_vids: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Dynamically re-bind receding cheek/jaw contour landmarks and mask hidden profile landmarks."""
+    n_frames = len(frame_obs)
+    n_pts = len(p0_base)
+    p0_per_frame = np.broadcast_to(p0_base[None, :, :], (n_frames, n_pts, 3)).copy()
+    d_per_frame = np.broadcast_to(d_base[None, :, :, :], (n_frames, n_pts, basis_eff.shape[0], 3)).copy()
+    vis_mask = np.ones((n_frames, n_pts), dtype=bool)
+
+    if len(tris_mesh) == 0:
+        return p0_per_frame, d_per_frame, vis_mask
+
+    V_cur_scaled = V_cur_unscaled * scale
+    vn_scaled = _compute_smooth_vertex_normals(V_cur_scaled, tris_mesh)
+    c_indices = np.where(is_contour)[0]
+    has_contour_cands = len(contour_cand_verts) >= 16 and len(c_indices) > 0
+    cand_pts_scaled = V_cur_scaled[contour_cand_verts] if has_contour_cands else np.empty((0, 3), dtype=np.float64)
+    cand_nrm = vn_scaled[contour_cand_verts] if has_contour_cands else np.empty((0, 3), dtype=np.float64)
+
+    for m, fd in enumerate(frame_obs):
+        R_m, _ = cv2.Rodrigues(rvecs[m].reshape(3, 1))
+        t_m = tvecs[m].reshape(3, 1)
+        K_m = K_list[m]
+
+        # Yaw angle in camera space (object +Z faces -Z_cv at frontal)
+        fwd_cv = R_m[:, 2]
+        yaw_deg = float(np.degrees(np.arctan2(fwd_cv[0], -fwd_cv[2])))
+        if abs(yaw_deg) < 12.0:
+            continue
+
+        # On steeper turns, downweight/mask non-contour landmarks on the far occluded side of head
+        if abs(yaw_deg) >= 25.0 and lm_ref_vids is not None and len(lm_ref_vids) == n_pts:
+            lm_cv = (p0_base @ R_m.T) + t_m.T
+            lm_vdir = -lm_cv / np.maximum(np.linalg.norm(lm_cv, axis=1, keepdims=True), 1e-6)
+            lm_ncv = vn_scaled[lm_ref_vids] @ R_m.T
+            ndotv_lm = np.sum(lm_ncv * lm_vdir, axis=1)
+            vis_mask[m, (~is_contour) & (ndotv_lm < 0.05)] = False
+
+        if not has_contour_cands:
+            continue
+
+        # Project candidate contour vertices & compute camera-space view dot normal
+        cand_cv = (cand_pts_scaled @ R_m.T) + t_m.T
+        c_norms = np.linalg.norm(cand_cv, axis=1, keepdims=True)
+        v_dir = -cand_cv / np.maximum(c_norms, 1e-6)
+        n_cv = cand_nrm @ R_m.T
+        ndotv = np.sum(n_cv * v_dir, axis=1)
+
+        grazing = (ndotv >= -0.20) & (ndotv <= 0.42) & (cand_cv[:, 2] > 1e-3)
+        if int(np.sum(grazing)) < 8:
+            continue
+
+        graz_idx = np.where(grazing)[0]
+        proj_graz, _ = cv2.projectPoints(cand_pts_scaled[graz_idx], rvecs[m].reshape(3, 1), t_m, K_m, dist_coeffs)
+        uv_graz = proj_graz.reshape(-1, 2)
+
+        obs = fd["obs_uv"]
+        u_mid = float(np.median(obs[:, 0]))
+        face_span_y = max(30.0, float(obs[:, 1].max() - obs[:, 1].min()))
+
+        P_c_cv = (p0_base[c_indices] @ R_m.T) + t_m.T
+        lm_side_screen = obs[c_indices, 0] - u_mid
+        graz_side_screen = uv_graz[:, 0] - u_mid
+        # Receding contour lies on the horizontal side the nose points toward
+        receding_sign = 1.0 if yaw_deg > 0.0 else -1.0
+
+        for ci_pos, j in enumerate(c_indices):
+            if lm_side_screen[ci_pos] * receding_sign <= 0.0:
+                continue
+            dy = np.abs(uv_graz[:, 1] - obs[j, 1])
+            same_side = (graz_side_screen * receding_sign) > 0.0
+            ok_band = same_side & (dy <= 0.12 * face_span_y)
+            if not np.any(ok_band):
+                continue
+            d2_uv = np.sum((uv_graz - obs[j]) ** 2, axis=1)
+            d2_uv = np.where(ok_band, d2_uv, 1e12)
+            best_g = int(np.argmin(d2_uv))
+            if d2_uv[best_g] < (0.16 * face_span_y) ** 2:
+                vid = int(contour_cand_verts[graz_idx[best_g]])
+                p0_per_frame[m, j] = V_neutral[vid] * scale
+                d_per_frame[m, j] = basis_eff[:, vid, :] * scale
+            else:
+                if P_c_cv[ci_pos, 2] > float(np.median(cand_cv[:, 2])) + 1.0:
+                    vis_mask[m, j] = False
+
+    return p0_per_frame, d_per_frame, vis_mask
+
+
+def _solve_local_elastic_rbf(
+    V_neutral: np.ndarray,
+    V_pca_unscaled: np.ndarray,
+    scale: np.ndarray,
+    frame_obs: List[dict],
+    rvecs: List[np.ndarray],
+    tvecs: List[np.ndarray],
+    K_list: List[np.ndarray],
+    dist_coeffs: Optional[np.ndarray],
+    ctrl_points_neutral: np.ndarray,
+    obs_list: List[dict],
+    rigidity: float,
+    lock_symmetry: bool,
+    n_iters: int = 2,
+    is_auto: bool = False,
+) -> List[dict]:
+    """Solve scale-invariant symmetric Gaussian RBF local surface deformation via Gauss-Newton."""
+    if float(rigidity) >= 10.0 or len(ctrl_points_neutral) == 0 or not obs_list:
+        return []
+
+    face_h = max(1.0, float(V_neutral[:, 1].max() - V_neutral[:, 1].min()))
+    sigma = (0.22 if is_auto else 0.16) * face_h
+    inv_2sig2 = 0.5 / (sigma * sigma)
+
+    # Deduplicate control centers with generous spacing to keep RBF matrix well-conditioned
+    min_sep = (0.70 if is_auto else 0.35) * sigma
+    max_ctrl = 20 if is_auto else 40
+    ctrl_unique: List[np.ndarray] = []
+    for pt in ctrl_points_neutral:
+        p = np.asarray(pt, dtype=np.float64)
+        p_check = p.copy()
+        if lock_symmetry and p_check[0] < 0.0:
+            p_check[0] = -p_check[0]
+        if any(np.linalg.norm(p_check - c) < min_sep for c in ctrl_unique):
+            continue
+        if lock_symmetry and p[0] < -0.15:
+            ctrl_unique.append(np.array([-p[0], p[1], p[2]], dtype=np.float64))
+        else:
+            ctrl_unique.append(p.copy())
+        if len(ctrl_unique) >= max_ctrl:
+            break
+
+    if not ctrl_unique:
+        return []
+    C_u = np.array(ctrl_unique, dtype=np.float64)  # (M_u, 3)
+    m_u = len(C_u)
+
+    def _eval_basis_matrices(pts_neu: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        d2_p = np.sum((pts_neu[:, None, :] - C_u[None, :, :]) ** 2, axis=2)
+        phi_p = np.exp(-d2_p * inv_2sig2)
+        if not lock_symmetry:
+            return phi_p, phi_p
+        C_mir = C_u.copy()
+        C_mir[:, 0] = -C_mir[:, 0]
+        d2_m = np.sum((pts_neu[:, None, :] - C_mir[None, :, :]) ** 2, axis=2)
+        phi_m = np.exp(-d2_m * inv_2sig2)
+        return 0.5 * (phi_p - phi_m), 0.5 * (phi_p + phi_m)
+
+    Kx_cc, Kyz_cc = _eval_basis_matrices(C_u)
+
+    # Precompute observation basis blocks per frame
+    obs_cached = []
+    total_obs_rows = 0
+    for item in obs_list:
+        pts_neu = np.asarray(item["pts_neu"], dtype=np.float64)
+        pts_base_unscaled = np.asarray(item["pts_base_unscaled"], dtype=np.float64)
+        pts_expr_scaled = np.asarray(item["pts_expr_scaled"], dtype=np.float64)
+        obs_uv = np.asarray(item["obs_uv"], dtype=np.float64)
+        weights = np.asarray(item["weights"], dtype=np.float64)
+        if len(pts_neu) == 0:
+            continue
+        Kx_p, Kyz_p = _eval_basis_matrices(pts_neu)
+        obs_cached.append({
+            "frame_idx": int(item["frame_idx"]),
+            "pts_neu": pts_neu,
+            "pts_base_unscaled": pts_base_unscaled,
+            "pts_expr_scaled": pts_expr_scaled,
+            "obs_uv": obs_uv,
+            "weights": weights,
+            "Kx": Kx_p,
+            "Kyz": Kyz_p,
+        })
+        total_obs_rows += len(pts_neu)
+
+    if total_obs_rows == 0:
+        return []
+
+    def _mean_unweighted_err(handles_eval: Optional[List[dict]]) -> float:
+        all_e: List[float] = []
+        for oc in obs_cached:
+            m = oc["frame_idx"]
+            rv = rvecs[m].reshape(3, 1)
+            tv = tvecs[m].reshape(3, 1)
+            d_loc = eval_local_rbf_deltas(oc["pts_neu"], handles_eval) if handles_eval else 0.0
+            P_sc = (oc["pts_base_unscaled"] + d_loc) * scale + oc["pts_expr_scaled"]
+            proj, _ = cv2.projectPoints(P_sc, rv, tv, K_list[m], dist_coeffs)
+            errs = np.linalg.norm(proj.reshape(-1, 2) - oc["obs_uv"], axis=1)
+            all_e.extend(errs.tolist())
+        return float(np.mean(all_e)) if all_e else 0.0
+
+    err_before = _mean_unweighted_err(None)
+
+    # Guaranteed-PSD smoothness matrix normalized dynamically to camera pixel Hessian scale
+    M_x_psd = (Kx_cc.T @ Kx_cc) + 0.35 * np.eye(m_u)
+    M_yz_psd = (Kyz_cc.T @ Kyz_cc) + 0.35 * np.eye(m_u)
+    z_mult = 1.8 if len(frame_obs) == 1 else 1.0
+    R_unit = np.zeros((3 * m_u, 3 * m_u), dtype=np.float64)
+    R_unit[0:m_u, 0:m_u] = M_x_psd
+    R_unit[m_u:2*m_u, m_u:2*m_u] = M_yz_psd
+    R_unit[2*m_u:3*m_u, 2*m_u:3*m_u] = M_yz_psd * z_mult
+
+    auto_reg = 0.16 if len(frame_obs) >= 2 else 0.28
+    alpha_reg = (auto_reg if is_auto else 0.045) * ((float(rigidity) / 3.5) ** 1.5)
+    R_reg: Optional[np.ndarray] = None
+    w_vec = np.zeros(3 * m_u, dtype=np.float64)
+
+    for _it in range(max(1, int(n_iters))):
+        wx = w_vec[0:m_u]
+        wy = w_vec[m_u:2*m_u]
+        wz = w_vec[2*m_u:3*m_u]
+
+        H_data = np.zeros((3 * m_u, 3 * m_u), dtype=np.float64)
+        g_data = np.zeros(3 * m_u, dtype=np.float64)
+
+        for oc in obs_cached:
+            m = oc["frame_idx"]
+            rv = rvecs[m].reshape(3, 1)
+            tv = tvecs[m].reshape(3, 1)
+            R_m, _ = cv2.Rodrigues(rv)
+            K_m = K_list[m]
+            fx, fy = float(K_m[0, 0]), float(K_m[1, 1])
+
+            dx_pts = oc["Kx"] @ wx
+            dy_pts = oc["Kyz"] @ wy
+            dz_pts = oc["Kyz"] @ wz
+            d_local = np.column_stack([dx_pts, dy_pts, dz_pts])
+            P_scaled = (oc["pts_base_unscaled"] + d_local) * scale + oc["pts_expr_scaled"]
+
+            proj, _ = cv2.projectPoints(P_scaled, rv, tv, K_m, dist_coeffs)
+            res_uv = oc["obs_uv"] - proj.reshape(-1, 2)  # (N_p, 2)
+
+            P_cv = (P_scaled @ R_m.T) + tv.T
+            z = np.maximum(P_cv[:, 2], 1e-4)
+            inv_z = 1.0 / z
+            inv_z2 = inv_z * inv_z
+
+            J_u_cam = np.stack([fx * inv_z, np.zeros_like(z), -fx * P_cv[:, 0] * inv_z2], axis=1)
+            J_v_cam = np.stack([np.zeros_like(z), fy * inv_z, -fy * P_cv[:, 1] * inv_z2], axis=1)
+            Ju_pt = (J_u_cam @ R_m) * scale[None, :]
+            Jv_pt = (J_v_cam @ R_m) * scale[None, :]
+
+            wt = oc["weights"]
+            Au = np.hstack([
+                Ju_pt[:, 0:1] * oc["Kx"],
+                Ju_pt[:, 1:2] * oc["Kyz"],
+                Ju_pt[:, 2:3] * oc["Kyz"],
+            ]) * wt[:, None]
+            Av = np.hstack([
+                Jv_pt[:, 0:1] * oc["Kx"],
+                Jv_pt[:, 1:2] * oc["Kyz"],
+                Jv_pt[:, 2:3] * oc["Kyz"],
+            ]) * wt[:, None]
+
+            ru = res_uv[:, 0] * wt
+            rv_res = res_uv[:, 1] * wt
+
+            H_data += (Au.T @ Au) + (Av.T @ Av)
+            g_data += (Au.T @ ru) + (Av.T @ rv_res)
+
+        if R_reg is None:
+            diag_d = np.diag(H_data)
+            pos_d = diag_d[diag_d > 1e-6]
+            h_scale = float(np.median(pos_d)) if len(pos_d) > 0 else 1.0
+            R_reg = (h_scale * alpha_reg) * R_unit
+
+        H = H_data + R_reg + (1e-5 * np.eye(3 * m_u))
+        g = g_data - (R_reg @ w_vec)
+
+        try:
+            dw = np.linalg.solve(H, g)
+        except np.linalg.LinAlgError:
+            break
+        w_vec += dw
+        if float(np.max(np.abs(dw))) < 1e-4:
+            break
+
+    handles: List[dict] = []
+    for j in range(m_u):
+        wx, wy, wz = float(w_vec[j]), float(w_vec[m_u + j]), float(w_vec[2 * m_u + j])
+        if max(abs(wx), abs(wy), abs(wz)) < 1e-4:
+            continue
+        cx, cy, cz = float(C_u[j, 0]), float(C_u[j, 1]), float(C_u[j, 2])
+        if lock_symmetry:
+            if abs(cx) < 0.08:
+                handles.append({"pos": [0.0, cy, cz], "w": [0.0, wy, wz], "sigma": float(sigma)})
+            else:
+                handles.append({"pos": [cx, cy, cz], "w": [0.5 * wx, 0.5 * wy, 0.5 * wz], "sigma": float(sigma)})
+                handles.append({"pos": [-cx, cy, cz], "w": [-0.5 * wx, 0.5 * wy, 0.5 * wz], "sigma": float(sigma)})
+        else:
+            handles.append({"pos": [cx, cy, cz], "w": [wx, wy, wz], "sigma": float(sigma)})
+
+    if not handles:
+        return []
+
+    # Uniformly scale handles if actual surface displacement exceeds safety ceiling (preserves smoothness)
+    auto_max_frac = 0.085 if len(frame_obs) >= 2 else 0.055
+    max_allowed = (auto_max_frac if is_auto else 0.10) * face_h
+    surf_disp = eval_local_rbf_deltas(V_neutral, handles)
+    max_v_disp = float(np.max(np.linalg.norm(surf_disp, axis=1)))
+    if max_v_disp > max_allowed and max_v_disp > 1e-8:
+        sc = float(max_allowed / max_v_disp)
+        for h_item in handles:
+            h_item["w"] = [float(v) * sc for v in h_item["w"]]
+
+    # Monotonic acceptance check: only keep local elastic polish if it improves unweighted fit
+    err_after = _mean_unweighted_err(handles)
+    if err_after >= err_before - 1e-3:
+        return []
+
+    return handles
+
+
+# ---------------------------------------------------------------------------
+# Manual Pin Multi-Angle FaceBuilder Reshape (PCA + Focal + Elastic RBF)
+# ---------------------------------------------------------------------------
 
 def solve_reshape_from_pins(
     multi_frame: bool = True,
     rigidity: Optional[float] = None,
     keyframe: bool = True,
     fit_expressions: Optional[bool] = None,
+    lock_symmetry: Optional[bool] = None,
+    estimate_focal: Optional[bool] = None,
+    fast_interactive: bool = False,
 ) -> Tuple[bool, float, str]:
-    """Jointly optimize 6-DoF pose(s), 3DMM identity shape, and optional FACS expressions from Pins."""
+    """Jointly optimize 6-DoF pose(s), 3DMM identity, optional focal, and symmetric local RBF from Pins."""
     state = state_mod.GeoTrackerState.instance()
     mesh = state.mesh_transform
     cam = state.camera_transform
@@ -403,7 +1160,13 @@ def solve_reshape_from_pins(
     k_cnt = basis.shape[0]
     bind_pins_to_surface(mesh, state.pins)
 
-    use_expr = bool(state.reshape_fit_expressions) if fit_expressions is None else bool(fit_expressions)
+    use_sym = bool(getattr(state, "reshape_lock_symmetry", True)) if lock_symmetry is None else bool(lock_symmetry)
+    use_focal = bool(getattr(state, "reshape_estimate_focal", False)) if estimate_focal is None else bool(estimate_focal)
+    use_expr = bool(getattr(state, "reshape_fit_expressions", False)) if fit_expressions is None else bool(fit_expressions)
+
+    sym_map = get_symmetry_vert_map(mesh) if use_sym else None
+    basis_eff = _symmetrize_pca_basis(basis, sym_map) if use_sym and sym_map is not None else basis
+
     exp_loaded = load_expression_basis(mesh) if use_expr else None
     exp_names: List[str] = []
     e_cnt = 0
@@ -425,7 +1188,6 @@ def solve_reshape_from_pins(
     else:
         selected_frames = [cur_f]
 
-    # Validate pin count
     total_obs = sum(
         len([p for p in state.pins if p.pin_id in state.targets_by_frame.get(f, {})])
         for f in selected_frames
@@ -439,23 +1201,28 @@ def solve_reshape_from_pins(
     k1 = float(dist_coeffs[0]) if has_dist else 0.0
     k2 = float(dist_coeffs[1]) if has_dist else 0.0
 
-    # Precompute scaled neutral positions, PCA shape basis & optional FACS expression deltas per pin
     pin_id_to_idx = {p.pin_id: i for i, p in enumerate(state.pins)}
+    p0_pins_neu = np.zeros((len(state.pins), 3), dtype=np.float64)
     p0_pins = np.zeros((len(state.pins), 3), dtype=np.float64)
     d_pins = np.zeros((len(state.pins), k_cnt, 3), dtype=np.float64)
     e_pins = np.zeros((len(state.pins), e_cnt, 3), dtype=np.float64) if e_cnt > 0 else None
     n_verts_id = len(V_neutral)
+
     for i, pin in enumerate(state.pins):
         if pin.tri_verts is not None and pin.tri_bary is not None:
             v0, v1, v2 = pin.tri_verts
             b0, b1, b2 = pin.tri_bary
             if 0 <= v0 < n_verts_id and 0 <= v1 < n_verts_id and 0 <= v2 < n_verts_id:
-                p0_pins[i] = (b0 * V_neutral[v0] + b1 * V_neutral[v1] + b2 * V_neutral[v2]) * scale
-                d_pins[i] = (b0 * basis[:, v0] + b1 * basis[:, v1] + b2 * basis[:, v2]) * scale
+                p_neu = b0 * V_neutral[v0] + b1 * V_neutral[v1] + b2 * V_neutral[v2]
+                p0_pins_neu[i] = p_neu
+                p0_pins[i] = p_neu * scale
+                d_pins[i] = (b0 * basis_eff[:, v0] + b1 * basis_eff[:, v1] + b2 * basis_eff[:, v2]) * scale
                 if e_pins is not None and exp_basis is not None:
                     e_pins[i] = (b0 * exp_basis[:, v0] + b1 * exp_basis[:, v1] + b2 * exp_basis[:, v2]) * scale
                 continue
-        p0_pins[i] = np.array(pin.local_pos, dtype=np.float64) * scale
+        p_neu = np.array(pin.local_pos, dtype=np.float64)
+        p0_pins_neu[i] = p_neu
+        p0_pins[i] = p_neu * scale
 
     from maya_geotracker import face_tracker
     existing_bs_list = face_tracker.find_blendshape_nodes(mesh)
@@ -464,7 +1231,6 @@ def solve_reshape_from_pins(
     view = camera_utils.get_view_for_camera(cam)
     K_view, _w, _h = camera_utils.get_viewport_intrinsics(view)
 
-    # Snapshot initial pose, expressions & pin observations for each selected frame
     frame_data = []
     orig_t = cmds.currentTime(query=True)
     try:
@@ -501,7 +1267,9 @@ def solve_reshape_from_pins(
 
     rig_val = float(rigidity) if rigidity is not None else float(state.reshape_rigidity)
     prior_w = rig_val * math.sqrt(max(1, len(frame_data)))
-    exp_prior_w = 1.25
+    mode_weights = 1.0 + 0.15 * (np.arange(k_cnt, dtype=np.float64) / float(max(1, k_cnt)))
+    # Heavy expression prior ensures neutral expressions stay near 0 rather than distorting face bones
+    exp_prior_w = 5.0
 
     beta0 = np.zeros(k_cnt, dtype=np.float64)
     if state.identity_coeffs:
@@ -509,22 +1277,34 @@ def solve_reshape_from_pins(
         beta0[:n_copy] = np.clip(state.identity_coeffs[:n_copy], -3.0, 3.0)
 
     n_frames = len(frame_data)
+    if use_focal and n_frames < 2:
+        # Jointly solving focal length + 30 PCA modes on a single frame is Z-depth degenerate
+        use_focal = False
     pose_dim = n_frames * 6
     id_end = pose_dim + k_cnt
+    expr_end = id_end + (n_frames * e_cnt)
+    focal_idx = expr_end if use_focal else -1
+
     alpha_inits = [fd["alpha0"] for fd in frame_data] if e_cnt > 0 else []
+    extra_f = [np.array([1.0], dtype=np.float64)] if use_focal else []
     x0 = np.concatenate(
-        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_data] + [beta0] + alpha_inits
+        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_data] + [beta0] + alpha_inits + extra_f
     )
     lb = np.full_like(x0, -np.inf)
     ub = np.full_like(x0, np.inf)
     lb[pose_dim:id_end] = -3.0
     ub[pose_dim:id_end] = 3.0
     if e_cnt > 0:
-        lb[id_end:] = 0.0
-        ub[id_end:] = 1.0
+        lb[id_end:expr_end] = 0.0
+        ub[id_end:expr_end] = 1.0
+    if use_focal:
+        lb[focal_idx] = 0.70
+        ub[focal_idx] = 1.45
+    focal_prior_w = 2.0
 
     def residuals(params: np.ndarray) -> np.ndarray:
         beta = params[pose_dim:id_end]
+        f_sc = float(params[focal_idx]) if use_focal else 1.0
         res_parts = []
         P_id_all = p0_pins + np.einsum("k,pkc->pc", beta, d_pins)
 
@@ -549,18 +1329,20 @@ def solve_reshape_from_pins(
                 xn = xn * rad
                 yn = yn * rad
             K_m = fd["K"]
-            u_hat = K_m[0, 0] * xn + K_m[0, 2]
-            v_hat = K_m[1, 1] * yn + K_m[1, 2]
+            u_hat = (K_m[0, 0] * f_sc) * xn + K_m[0, 2]
+            v_hat = (K_m[1, 1] * f_sc) * yn + K_m[1, 2]
             obs = fd["obs_uv"]
             diff = np.empty(len(obs) * 2, dtype=np.float64)
             diff[0::2] = u_hat - obs[:, 0]
             diff[1::2] = v_hat - obs[:, 1]
             res_parts.append(diff)
 
-        res_parts.append(beta * prior_w)
+        res_parts.append(beta * prior_w * mode_weights)
+        if use_focal:
+            res_parts.append(np.array([(f_sc - 1.0) * focal_prior_w], dtype=np.float64))
         return np.concatenate(res_parts)
 
-    if multi_frame:
+    if not fast_interactive:
         state.push_undo()
 
     sol = least_squares(
@@ -570,12 +1352,18 @@ def solve_reshape_from_pins(
         method="trf",
         loss="soft_l1",
         f_scale=2.0,
-        max_nfev=65 if (multi_frame or e_cnt > 0) else 25,
+        max_nfev=18 if fast_interactive else (65 if (multi_frame or e_cnt > 0 or use_focal) else 30),
     )
 
+    f_scale_solved = float(np.clip(sol.x[focal_idx], 0.70, 1.45)) if use_focal else 1.0
+    if use_focal and abs(f_scale_solved - 1.0) > 1e-4:
+        _apply_focal_scale_to_camera_and_rays(cam, f_scale_solved, state)
+        for fd in frame_data:
+            fd["K"][0, 0] *= f_scale_solved
+            fd["K"][1, 1] *= f_scale_solved
+
     beta_new = np.clip(sol.x[pose_dim:id_end], -3.0, 3.0)
-    state.identity_coeffs = [float(v) for v in beta_new]
-    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=False)
+    V_pca = V_neutral + np.tensordot(beta_new, basis_eff, axes=(0, 0))
 
     solved_alphas: List[np.ndarray] = []
     if e_cnt > 0:
@@ -583,13 +1371,66 @@ def solve_reshape_from_pins(
             a_start = id_end + m * e_cnt
             solved_alphas.append(np.clip(sol.x[a_start: a_start + e_cnt], 0.0, 1.0))
 
+    rvecs_sol = [sol.x[m * 6: m * 6 + 3].copy() for m in range(n_frames)]
+    tvecs_sol = [sol.x[m * 6 + 3: m * 6 + 6].copy() for m in range(n_frames)]
+    K_sol = [fd["K"] for fd in frame_data]
+
+    # Stage 3: Symmetric Local Elastic RBF Deformation around active Pins
+    pin_obs_list = []
+    active_ctrl_pts = []
+    seen_ctrl_ids = set()
+    delta_pca_pins = np.einsum("k,pkc->pc", beta_new, d_pins) / np.maximum(scale, 1e-6)
+    for m, fd in enumerate(frame_data):
+        p_idx = fd["p_indices"]
+        for pid_local in p_idx:
+            if int(pid_local) not in seen_ctrl_ids:
+                seen_ctrl_ids.add(int(pid_local))
+                active_ctrl_pts.append(p0_pins_neu[int(pid_local)])
+        pts_base_u = p0_pins_neu[p_idx] + delta_pca_pins[p_idx]
+        if e_cnt > 0 and e_pins is not None:
+            pts_expr_s = np.einsum("e,pec->pc", solved_alphas[m], e_pins[p_idx])
+        else:
+            pts_expr_s = np.zeros((len(p_idx), 3), dtype=np.float64)
+        pin_obs_list.append({
+            "frame_idx": m,
+            "pts_neu": p0_pins_neu[p_idx],
+            "pts_base_unscaled": pts_base_u,
+            "pts_expr_scaled": pts_expr_s,
+            "obs_uv": fd["obs_uv"],
+            "weights": np.ones(len(p_idx), dtype=np.float64),
+        })
+
+    ctrl_arr = np.array(active_ctrl_pts, dtype=np.float64) if active_ctrl_pts else np.empty((0, 3), dtype=np.float64)
+    local_handles = _solve_local_elastic_rbf(
+        V_neutral,
+        V_pca,
+        scale,
+        frame_data,
+        rvecs_sol,
+        tvecs_sol,
+        K_sol,
+        dist_coeffs,
+        ctrl_arr,
+        pin_obs_list,
+        rigidity=rig_val,
+        lock_symmetry=use_sym,
+        n_iters=1 if fast_interactive else 2,
+    )
+
+    state.identity_coeffs = [float(v) for v in beta_new]
+    state.local_reshape_handles = local_handles
+    apply_face_shape(mesh, state.identity_coeffs, local_handles=local_handles, lock_symmetry=use_sym, update_pins=False)
+
     max_alpha = float(max((float(np.max(a)) for a in solved_alphas), default=0.0))
     bs_node_active = existing_bs
     if e_cnt > 0 and (existing_bs is not None or max_alpha > 0.05):
         bs_node_active = _ensure_blendshape_node(mesh)
 
-    # Apply solved poses & expressions back to every frame (keeping original currentTime at end)
-    P_id_new = p0_pins + np.einsum("k,pkc->pc", beta_new, d_pins)
+    # Read back final neutral-evaluated pin points for exact error measurement
+    face_h = max(1.0, float(V_neutral[:, 1].max() - V_neutral[:, 1].min()))
+    delta_loc_pins = eval_local_rbf_deltas(p0_pins_neu, local_handles, max_disp=0.10 * face_h) * scale
+    P_shape_pins = p0_pins + np.einsum("k,pkc->pc", beta_new, d_pins) + delta_loc_pins
+
     cur_mean_err = 0.0
     cur_expr_summary = ""
     all_errs: List[float] = []
@@ -602,8 +1443,8 @@ def solve_reshape_from_pins(
             if e_cnt > 0 and bs_node_active:
                 _apply_frame_expression_weights(bs_node_active, exp_names, solved_alphas[m], f_num, do_key)
 
-            rv = sol.x[m * 6: m * 6 + 3]
-            tv = sol.x[m * 6 + 3: m * 6 + 6].reshape(3, 1)
+            rv = rvecs_sol[m]
+            tv = tvecs_sol[m].reshape(3, 1)
             R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
             animated_node = camera_utils.apply_cv_pose(
                 mesh, cam, R_m, tv, track_mode=state.track_mode
@@ -623,7 +1464,7 @@ def solve_reshape_from_pins(
                     pass
 
             p_idx = fd["p_indices"]
-            P_f = P_id_new[p_idx]
+            P_f = P_shape_pins[p_idx]
             if e_cnt > 0 and e_pins is not None:
                 P_f = P_f + np.einsum("e,pec->pc", solved_alphas[m], e_pins[p_idx])
             proj, _ = cv2.projectPoints(P_f, rv.reshape(3, 1), tv, fd["K"], dist_coeffs)
@@ -645,143 +1486,40 @@ def solve_reshape_from_pins(
     beta_norm = float(np.linalg.norm(beta_new))
     if not cur_expr_summary and solved_alphas:
         cur_expr_summary = _format_top_expressions(exp_names, solved_alphas[0])
+
+    fl_suffix = ""
+    if use_focal:
+        cam_shapes = cmds.listRelatives(cam, shapes=True, type="camera") or []
+        if cam_shapes:
+            fl_now = float(cmds.getAttr(f"{cam_shapes[0]}.focalLength"))
+            fl_suffix = f" | FL: {fl_now:.1f}mm"
+    el_suffix = f" + {len(local_handles)} RBF" if local_handles else ""
     expr_suffix = f" | Expr: {cur_expr_summary}" if cur_expr_summary else ""
     msg = (
-        f"Reshaped '{mesh}' across {n_frames} frame(s) ({total_obs} pins) | "
-        f"Err: {overall_err:.2f} px | Shape ||b||={beta_norm:.2f}{expr_suffix}"
+        f"Reshaped '{mesh}' ({n_frames}f, {total_obs} pins{el_suffix}) | "
+        f"Err: {overall_err:.2f} px | ||b||={beta_norm:.2f}{fl_suffix}{expr_suffix}"
     )
     state.last_status = msg
-    state.save_to_scene()
+    if not fast_interactive:
+        state.save_to_scene()
     state.notify()
     return True, overall_err, msg
 
 
-def reset_face_shape(mesh_transform: str) -> Tuple[bool, str]:
-    """Restore neutral ICT-FaceKit identity shape (beta = 0) while preserving topology and Pins."""
-    if not is_reshapable_mesh(mesh_transform):
-        return False, "Active mesh is not a reshapable ICT-FaceKit Head or Face Mask."
-
-    state = state_mod.GeoTrackerState.instance()
-    state.push_undo()
-    bind_pins_to_surface(mesh_transform, state.pins)
-    state.identity_coeffs = []
-    apply_identity_coeffs(mesh_transform, [], update_pins=True)
-    state.last_status = f"Reset '{mesh_transform}' back to neutral ICT-FaceKit shape."
-    state.save_to_scene()
-    state.notify()
-    return True, state.last_status
-
-
 # ---------------------------------------------------------------------------
-# 1-Click Neural Auto-Reshape (YuNet + PFLD 68-Landmark 3DMM Solver)
+# 1-Click Neural Auto-Reshape (MediaPipe 478 / PFLD + Sliding Contour + RBF)
 # ---------------------------------------------------------------------------
-
-def _get_pfld_net():
-    global _PFLD_NET_CACHE
-    if _PFLD_NET_CACHE is not None:
-        return _PFLD_NET_CACHE
-    if not os.path.isfile(mesh_presets.PFLD_ONNX):
-        return None
-    net = cv2.dnn.readNetFromONNX(mesh_presets.PFLD_ONNX)
-    _PFLD_NET_CACHE = net
-    return net
-
-
-def get_mesh_68_landmark_indices(mesh_transform: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (lm_slot_indices (M,), mesh_vert_indices (M,)) for ICT Head or Face Mask."""
-    lm68_full = _get_lm68_ids_full()
-    if lm68_full is None or len(lm68_full) != 68:
-        raise RuntimeError("Missing 68-landmark vertex map in ict_vfx_head_identity.npz.")
-
-    n_v = _get_mesh_vertex_count(mesh_transform)
-    if cmds.attributeQuery(mesh_presets.SOURCE_VERT_MAP_ATTR, node=mesh_transform, exists=True):
-        raw = cmds.getAttr(f"{mesh_transform}.{mesh_presets.SOURCE_VERT_MAP_ATTR}") or ""
-        vmap = json.loads(raw)
-        if isinstance(vmap, list) and len(vmap) == n_v:
-            orig_to_sub = {int(ov): int(nv) for nv, ov in enumerate(vmap)}
-            slots = []
-            m_verts = []
-            for slot_idx, orig_vid in enumerate(lm68_full):
-                sub_vid = orig_to_sub.get(int(orig_vid))
-                if sub_vid is not None:
-                    slots.append(slot_idx)
-                    m_verts.append(sub_vid)
-            return np.array(slots, dtype=np.int32), np.array(m_verts, dtype=np.int32)
-
-    return np.arange(68, dtype=np.int32), lm68_full.astype(np.int32)
-
-
-def detect_68_landmarks_2d(
-    bgr_img: np.ndarray,
-) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray]]:
-    """Detect face via YuNet and extract 68 Multi-PIE 2D landmarks via PFLD ONNX."""
-    from maya_geotracker import face_align
-
-    yh = face_align._detect_face_yunet(bgr_img)
-    if yh is None:
-        return None
-    bbox, lm5_2d, _score = yh
-    net = _get_pfld_net()
-    if net is None:
-        return None
-
-    bx, by, bw, bh = bbox
-    side = max(16, int(round(max(bw, bh) * 1.25)))
-    cx = int(round(bx + bw * 0.5))
-    cy = int(round(by + bh * 0.54))
-    x0, y0 = cx - side // 2, cy - side // 2
-    x1, y1 = x0 + side, y0 + side
-
-    img_h, img_w = bgr_img.shape[:2]
-    pad_l = max(0, -x0)
-    pad_t = max(0, -y0)
-    pad_r = max(0, x1 - img_w)
-    pad_b = max(0, y1 - img_h)
-    crop = bgr_img[max(0, y0):min(img_h, y1), max(0, x0):min(img_w, x1)]
-    if crop.size == 0:
-        return None
-    if pad_l or pad_t or pad_r or pad_b:
-        crop = cv2.copyMakeBorder(crop, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
-
-    # Gently brighten very dark chiaroscuro crops for stable jawline/brow prediction
-    if float(np.mean(crop)) < 50.0:
-        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
-        l_ch, a_ch, b_ch = cv2.split(lab)
-        l_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
-        crop_in = cv2.cvtColor(cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
-    else:
-        crop_in = crop
-
-    blob = cv2.dnn.blobFromImage(
-        crop_in, scalefactor=1.0 / 255.0, size=(112, 112), mean=(0, 0, 0), swapRB=True, crop=False
-    )
-    net.setInput(blob)
-    out_names = net.getUnconnectedOutLayersNames()
-    # Select the 196-element (98*2) or 136-element (68*2) coordinate output layer
-    outs = net.forward(out_names)
-    coord_arr = min(outs, key=lambda a: abs(a.size - 196) if a.size in (136, 196) else 10**9).flatten()
-
-    pts_norm = coord_arr.reshape(-1, 2).astype(np.float64)
-    if len(pts_norm) == 98:
-        pts68_norm = pts_norm[_WFLW_98_TO_IBUG_68]
-    else:
-        pts68_norm = pts_norm[:68]
-
-    pts68_img = np.column_stack([
-        float(x0) + pts68_norm[:, 0] * float(side),
-        float(y0) + pts68_norm[:, 1] * float(side),
-    ])
-    return bbox, pts68_img, lm5_2d
-
 
 def auto_reshape_from_footage(
     frames: Optional[List[int]] = None,
     rigidity: Optional[float] = None,
     keyframe: bool = True,
     fit_expressions: Optional[bool] = None,
+    lock_symmetry: Optional[bool] = None,
+    estimate_focal: Optional[bool] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[bool, float, str]:
-    """1-Click Auto-Reshape: detect 68 landmarks and jointly solve 3DMM identity + FACS expressions."""
+    """1-Click FaceBuilder Auto-Reshape: 478-pt ONNX + Symmetric PCA + Sliding Contour + RBF."""
     from maya_geotracker import face_align, face_tracker
 
     state = state_mod.GeoTrackerState.instance()
@@ -792,46 +1530,36 @@ def auto_reshape_from_footage(
         return False, 0.0, "Select a valid Target Mesh and Camera first."
     if not is_reshapable_mesh(mesh):
         return False, 0.0, "Auto-Reshape supports 'Head (VFX Clean)' and 'Face Mask (VFX Front)' presets."
-    if _get_pfld_net() is None:
-        return False, 0.0, "Missing 68-landmark ONNX model (assets/pfld_landmarks.onnx)."
+    if _get_mp478_session() is None and _get_pfld_net() is None:
+        return False, 0.0, "Missing facial landmark ONNX models in assets/."
 
     img_plane = tracker.get_camera_image_plane(cam)
     if not img_plane:
         return False, 0.0, f"No Image Plane found on camera '{cam}'."
 
+    use_sym = bool(getattr(state, "reshape_lock_symmetry", True)) if lock_symmetry is None else bool(lock_symmetry)
+    use_focal = bool(getattr(state, "reshape_estimate_focal", False)) if estimate_focal is None else bool(estimate_focal)
+    use_expr = bool(getattr(state, "reshape_fit_expressions", False)) if fit_expressions is None else bool(fit_expressions)
+
     cur_f = state.current_frame()
     target_frames = [int(f) for f in frames] if frames else [cur_f]
 
     V_neutral, basis = load_identity_basis(mesh)
-    lm_slots, mesh_vids = get_mesh_68_landmark_indices(mesh)
-    if len(lm_slots) < 12:
-        return False, 0.0, "Too few facial landmarks mapped on this mesh."
-
     k_cnt = basis.shape[0]
     scale = camera_utils.get_mesh_scale(mesh)
-    p0_lm = V_neutral[mesh_vids] * scale           # (M, 3)
-    d_lm = basis[:, mesh_vids, :] * scale          # (K, M, 3)
-    d_lm = np.transpose(d_lm, (1, 0, 2))           # (M, K, 3)
+    sym_map = get_symmetry_vert_map(mesh) if use_sym else None
+    basis_eff = _symmetrize_pca_basis(basis, sym_map) if use_sym and sym_map is not None else basis
 
-    use_expr = bool(state.reshape_fit_expressions) if fit_expressions is None else bool(fit_expressions)
+    dense_map = _get_mesh_dense_landmark_mapping(mesh) if _get_mp478_session() is not None else None
+    use_dense_mp = dense_map is not None
+
     exp_loaded = load_expression_basis(mesh) if use_expr else None
     exp_names: List[str] = []
     e_cnt = 0
-    e_lm = None
+    exp_basis = None
     if exp_loaded is not None:
         exp_names, exp_basis = exp_loaded
         e_cnt = len(exp_names)
-        e_lm = np.transpose(exp_basis[:, mesh_vids, :] * scale, (1, 0, 2))  # (M, E, 3)
-
-    # Landmark weights: boost eyes & outer/inner lips when expression fitting is enabled
-    w_full = np.ones(68, dtype=np.float64)
-    w_full[0:17] = 0.55
-    if e_cnt > 0:
-        w_full[36:60] = 1.30
-        w_full[60:68] = 1.10
-    else:
-        w_full[60:68] = 0.40
-    lm_w = w_full[lm_slots]
 
     dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
     has_dist = dist_coeffs is not None
@@ -841,25 +1569,113 @@ def auto_reshape_from_footage(
     existing_bs_list = face_tracker.find_blendshape_nodes(mesh)
     existing_bs = existing_bs_list[0] if existing_bs_list else None
 
-    frame_obs = []
+    # 1. Collect raw detections across all target frames first (guarantees shape consistency)
+    raw_dets = []
     for idx_f, f_num in enumerate(target_frames):
         if progress_cb:
-            progress_cb(idx_f, len(target_frames) + 1, f"Detecting 68 landmarks on F{f_num}...")
+            progress_cb(idx_f, len(target_frames) + 2, f"Detecting dense landmarks on F{f_num}...")
         img_path = tracker.resolve_image_path_for_frame(img_plane, f_num)
         if not img_path:
             continue
         bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
         if bgr is None:
             continue
-        det = detect_68_landmarks_2d(bgr)
+        det = detect_dense_landmarks_2d(bgr) if use_dense_mp else None
         if det is None:
-            continue
-        _bbox, lm68_2d, lm5_2d = det
+            det68 = detect_68_landmarks_2d(bgr)
+            if det68 is None:
+                continue
+            _bbox, pts_img, lm5_2d = det68
+            backend = "PFLD68"
+        else:
+            _bbox, pts_img, lm5_2d, backend = det
         img_h, img_w = bgr.shape[:2]
-        K_f = tracker.get_image_plate_intrinsics(cam, img_w, img_h)
+        raw_dets.append({
+            "frame": f_num,
+            "img_w": img_w,
+            "img_h": img_h,
+            "pts_img": pts_img,
+            "lm5_2d": lm5_2d,
+            "backend": backend,
+        })
 
-        # Robust front-facing initial pose from 5 YuNet landmarks
-        pnp_5 = face_align._solve_pnp_from_5_landmarks(obj_5_init, lm5_2d, K_f, dist_coeffs)
+    if not raw_dets:
+        return False, 0.0, "No face detected in the selected frame(s) for Auto-Reshape."
+
+    # In multi-frame mode, prefer >=2 high-confidence MP478 frames over mixing degraded profile PFLD fallbacks
+    if len(target_frames) > 1 and dense_map is not None:
+        mp478_dets = [d for d in raw_dets if d["backend"] == "MP478"]
+        if len(mp478_dets) >= 2:
+            raw_dets = mp478_dets
+
+    # 2. Build unified 3D/2D landmark arrays matching all detected frames
+    all_mp478 = (dense_map is not None) and all(d["backend"] == "MP478" for d in raw_dets)
+    backend_used = "MP478" if all_mp478 else ("PFLD68" if all(d["backend"] == "PFLD68" for d in raw_dets) else "MP+PFLD68")
+
+    if all_mp478 and dense_map is not None:
+        mp_idx = dense_map["mp_indices"]
+        tv = dense_map["tri_verts"]
+        tb = dense_map["tri_bary"]
+        lm_w = dense_map["weights"].copy()
+        is_contour = dense_map["is_contour"]
+        is_inner_lip = dense_map["is_inner_lip"]
+        contour_cands = dense_map["contour_cand_verts"]
+        lm_ref_vids = tv[:, 0].astype(np.int32)
+
+        if e_cnt == 0:
+            lm_w = np.where(is_inner_lip, lm_w * 0.25, lm_w)
+
+        p0_neu = (
+            tb[:, 0:1] * V_neutral[tv[:, 0]]
+            + tb[:, 1:2] * V_neutral[tv[:, 1]]
+            + tb[:, 2:3] * V_neutral[tv[:, 2]]
+        )
+        p0_lm = p0_neu * scale
+        d_lm = (
+            tb[:, 0:1, None] * np.transpose(basis_eff[:, tv[:, 0], :], (1, 0, 2))
+            + tb[:, 1:2, None] * np.transpose(basis_eff[:, tv[:, 1], :], (1, 0, 2))
+            + tb[:, 2:3, None] * np.transpose(basis_eff[:, tv[:, 2], :], (1, 0, 2))
+        ) * scale
+        e_lm = None
+        if e_cnt > 0 and exp_basis is not None:
+            e_lm = (
+                tb[:, 0:1, None] * np.transpose(exp_basis[:, tv[:, 0], :], (1, 0, 2))
+                + tb[:, 1:2, None] * np.transpose(exp_basis[:, tv[:, 1], :], (1, 0, 2))
+                + tb[:, 2:3, None] * np.transpose(exp_basis[:, tv[:, 2], :], (1, 0, 2))
+            ) * scale
+    else:
+        lm_slots, mesh_vids = get_mesh_68_landmark_indices(mesh)
+        if len(lm_slots) < 12:
+            return False, 0.0, "Too few facial landmarks mapped on this mesh."
+        p0_neu = V_neutral[mesh_vids]
+        p0_lm = p0_neu * scale
+        d_lm = np.transpose(basis_eff[:, mesh_vids, :] * scale, (1, 0, 2))
+        e_lm = np.transpose(exp_basis[:, mesh_vids, :] * scale, (1, 0, 2)) if (e_cnt > 0 and exp_basis is not None) else None
+        is_contour = np.array([s <= 16 for s in lm_slots], dtype=bool)
+        is_inner_lip = np.array([s >= 60 for s in lm_slots], dtype=bool)
+        lm_ref_vids = mesh_vids.astype(np.int32)
+        contour_cands = dense_map["contour_cand_verts"] if dense_map is not None else np.empty((0,), dtype=np.int32)
+        w_full = np.ones(68, dtype=np.float64)
+        w_full[0:17] = 0.55
+        w_full[36:60] = 1.30 if e_cnt > 0 else 1.20
+        w_full[60:68] = 1.10 if e_cnt > 0 else 0.35
+        lm_w = w_full[lm_slots]
+        arch468 = _get_mp468_archive()
+        mp_68_table = np.asarray(arch468["mp468_to_ibug68"], dtype=np.int32) if (arch468 is not None and "mp468_to_ibug68" in arch468) else None
+
+    frame_obs = []
+    for rd in raw_dets:
+        f_num = rd["frame"]
+        pts_img = rd["pts_img"]
+        if all_mp478:
+            obs_uv = pts_img[mp_idx]
+        elif rd["backend"] == "MP478" and mp_68_table is not None:
+            obs_uv = pts_img[mp_68_table[lm_slots]]
+        else:
+            obs_uv = pts_img[lm_slots]
+
+        K_f = tracker.get_image_plate_intrinsics(cam, rd["img_w"], rd["img_h"])
+        pnp_5 = face_align._solve_pnp_from_5_landmarks(obj_5_init, rd["lm5_2d"], K_f, dist_coeffs)
         if pnp_5 is None:
             continue
         R_0, t_0, _err5 = pnp_5
@@ -867,22 +1683,26 @@ def auto_reshape_from_footage(
         alpha0 = _read_frame_expression_weights(existing_bs, exp_names, f_num) if e_cnt > 0 else np.empty(0, dtype=np.float64)
         frame_obs.append({
             "frame": f_num,
-            "obs_uv": lm68_2d[lm_slots],
-            "K": K_f,
+            "obs_uv": obs_uv,
+            "K": K_f.copy(),
             "rvec0": rv_0.reshape(3),
             "tvec0": t_0.reshape(3),
             "alpha0": alpha0,
         })
 
     if not frame_obs:
-        return False, 0.0, "No face detected in the selected frame(s) for Auto-Reshape."
+        return False, 0.0, "No face pose could be initialized for Auto-Reshape."
 
     if progress_cb:
-        progress_cb(len(target_frames), len(target_frames) + 1, f"Fitting 3DMM shape & expressions across {len(frame_obs)} frame(s)...")
+        progress_cb(len(target_frames), len(target_frames) + 2, f"Fitting FaceBuilder 3DMM ({backend_used}) across {len(frame_obs)} frame(s)...")
 
     rig_val = float(rigidity) if rigidity is not None else float(state.reshape_rigidity)
-    prior_w = rig_val * math.sqrt(float(len(frame_obs))) * 3.0
-    exp_prior_w = 2.2
+    # Keep PCA prior balanced even when user picks "PCA Only (12.0)" (which skips Elastic RBF)
+    rig_pca = 3.5 if rig_val >= 10.0 else min(rig_val, 7.0)
+    prior_mult = 4.5 if len(frame_obs) >= 2 else 6.5
+    prior_w = rig_pca * math.sqrt(float(len(frame_obs)) * (float(len(p0_lm)) / 68.0)) * prior_mult
+    mode_weights = 1.0 + 0.15 * (np.arange(k_cnt, dtype=np.float64) / float(max(1, k_cnt)))
+    exp_prior_w = 6.5
 
     beta0 = np.zeros(k_cnt, dtype=np.float64)
     if state.identity_coeffs:
@@ -890,70 +1710,121 @@ def auto_reshape_from_footage(
         beta0[:n_copy] = np.clip(state.identity_coeffs[:n_copy], -3.0, 3.0)
 
     n_frames = len(frame_obs)
+    if use_focal and n_frames < 2:
+        # Jointly solving focal length + 30 PCA modes on a single frame is Z-depth degenerate
+        use_focal = False
     pose_dim = n_frames * 6
     id_end = pose_dim + k_cnt
+    expr_end = id_end + (n_frames * e_cnt)
+    focal_idx = expr_end if use_focal else -1
+
     alpha_inits = [fd["alpha0"] for fd in frame_obs] if e_cnt > 0 else []
+    extra_f = [np.array([1.0], dtype=np.float64)] if use_focal else []
     x0 = np.concatenate(
-        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_obs] + [beta0] + alpha_inits
+        [np.concatenate([fd["rvec0"], fd["tvec0"]]) for fd in frame_obs] + [beta0] + alpha_inits + extra_f
     )
     lb = np.full_like(x0, -np.inf)
     ub = np.full_like(x0, np.inf)
     lb[pose_dim:id_end] = -3.0
     ub[pose_dim:id_end] = 3.0
     if e_cnt > 0:
-        lb[id_end:] = 0.0
-        ub[id_end:] = 1.0
+        lb[id_end:expr_end] = 0.0
+        ub[id_end:expr_end] = 1.0
+    if use_focal:
+        lb[focal_idx] = 0.70
+        ub[focal_idx] = 1.45
+    focal_prior_w = 2.0
 
-    def residuals(params: np.ndarray) -> np.ndarray:
-        beta = params[pose_dim:id_end]
-        P_id_lm = p0_lm + np.einsum("k,mkc->mc", beta, d_lm)
-        parts = []
-        for m, fd in enumerate(frame_obs):
-            rv = params[m * 6: m * 6 + 3]
-            tv = params[m * 6 + 3: m * 6 + 6]
-            R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
-            P_lm = P_id_lm
-            if e_cnt > 0 and e_lm is not None:
-                a_start = id_end + m * e_cnt
-                alpha_m = params[a_start: a_start + e_cnt]
-                P_lm = P_lm + np.einsum("e,mec->mc", alpha_m, e_lm)
-                parts.append(alpha_m * exp_prior_w)
-            P_cv = (P_lm @ R_m.T) + tv.reshape(1, 3)
-            z = np.maximum(P_cv[:, 2], 1e-4)
-            xn = P_cv[:, 0] / z
-            yn = P_cv[:, 1] / z
-            if has_dist:
-                r2 = xn * xn + yn * yn
-                rad = 1.0 + k1 * r2 + k2 * r2 * r2
-                xn = xn * rad
-                yn = yn * rad
-            K_m = fd["K"]
-            u_hat = K_m[0, 0] * xn + K_m[0, 2]
-            v_hat = K_m[1, 1] * yn + K_m[1, 2]
-            obs = fd["obs_uv"]
-            diff = np.empty(len(obs) * 2, dtype=np.float64)
-            diff[0::2] = (u_hat - obs[:, 0]) * lm_w
-            diff[1::2] = (v_hat - obs[:, 1]) * lm_w
-            parts.append(diff)
+    # Per-frame landmark arrays (re-bound cleanly in Pass 2 by Sliding Contour!)
+    p0_per_f = np.broadcast_to(p0_lm[None, :, :], (n_frames, len(p0_lm), 3)).copy()
+    d_per_f = np.broadcast_to(d_lm[None, :, :, :], (n_frames, len(p0_lm), k_cnt, 3)).copy()
+    vis_mask = np.ones((n_frames, len(p0_lm)), dtype=bool)
 
-        parts.append(beta * prior_w)
-        return np.concatenate(parts)
+    def _run_pca_stage(x_init: np.ndarray, max_nfev: int):
+        def residuals(params: np.ndarray) -> np.ndarray:
+            beta = params[pose_dim:id_end]
+            f_sc = float(params[focal_idx]) if use_focal else 1.0
+            parts = []
+            for m, fd in enumerate(frame_obs):
+                rv = params[m * 6: m * 6 + 3]
+                tv = params[m * 6 + 3: m * 6 + 6]
+                R_m, _ = cv2.Rodrigues(rv.reshape(3, 1))
+                P_lm = p0_per_f[m] + np.einsum("k,mkc->mc", beta, d_per_f[m])
+                if e_cnt > 0 and e_lm is not None:
+                    a_start = id_end + m * e_cnt
+                    alpha_m = params[a_start: a_start + e_cnt]
+                    P_lm = P_lm + np.einsum("e,mec->mc", alpha_m, e_lm)
+                    parts.append(alpha_m * exp_prior_w)
+                P_cv = (P_lm @ R_m.T) + tv.reshape(1, 3)
+                z = np.maximum(P_cv[:, 2], 1e-4)
+                xn = P_cv[:, 0] / z
+                yn = P_cv[:, 1] / z
+                if has_dist:
+                    r2 = xn * xn + yn * yn
+                    rad = 1.0 + k1 * r2 + k2 * r2 * r2
+                    xn = xn * rad
+                    yn = yn * rad
+                K_m = fd["K"]
+                u_hat = (K_m[0, 0] * f_sc) * xn + K_m[0, 2]
+                v_hat = (K_m[1, 1] * f_sc) * yn + K_m[1, 2]
+                obs = fd["obs_uv"]
+                w_m = np.where(vis_mask[m], lm_w, lm_w * 0.2)
+                diff = np.empty(len(obs) * 2, dtype=np.float64)
+                diff[0::2] = (u_hat - obs[:, 0]) * w_m
+                diff[1::2] = (v_hat - obs[:, 1]) * w_m
+                parts.append(diff)
 
-    sol = least_squares(
-        residuals,
-        x0,
-        bounds=(lb, ub),
-        method="trf",
-        loss="soft_l1",
-        f_scale=4.0,
-        max_nfev=75 if e_cnt > 0 else 60,
-    )
+            parts.append(beta * prior_w * mode_weights)
+            if use_focal:
+                parts.append(np.array([(f_sc - 1.0) * focal_prior_w], dtype=np.float64))
+            return np.concatenate(parts)
+
+        return least_squares(
+            residuals,
+            x_init,
+            bounds=(lb, ub),
+            method="trf",
+            loss="soft_l1",
+            f_scale=3.0 if backend_used == "MP478" else 4.0,
+            max_nfev=max_nfev,
+        )
+
+    # Pass 1: Initial global PCA (+ optional focal/expressions)
+    sol = _run_pca_stage(x0, max_nfev=55 if (e_cnt > 0 or use_focal) else 45)
+    beta_p1 = np.clip(sol.x[pose_dim:id_end], -3.0, 3.0)
+    f_sc_p1 = float(np.clip(sol.x[focal_idx], 0.70, 1.45)) if use_focal else 1.0
+
+    # Pass 2: Dynamic Sliding Occluding Contour + profile occlusion gating
+    if len(contour_cands) >= 16 or n_frames > 1:
+        V_p1 = V_neutral + np.tensordot(beta_p1, basis_eff, axes=(0, 0))
+        tris_mesh = _get_mesh_triangles_np(mesh)
+        rvecs_p1 = [sol.x[m * 6: m * 6 + 3].copy() for m in range(n_frames)]
+        tvecs_p1 = [sol.x[m * 6 + 3: m * 6 + 6].copy() for m in range(n_frames)]
+        K_p1 = []
+        for fd in frame_obs:
+            Kp = fd["K"].copy()
+            Kp[0, 0] *= f_sc_p1
+            Kp[1, 1] *= f_sc_p1
+            K_p1.append(Kp)
+        p0_per_f, d_per_f, vis_mask = _update_sliding_contour_targets(
+            V_p1, V_neutral, basis_eff, scale, tris_mesh, contour_cands,
+            p0_lm, d_lm, is_contour, frame_obs, rvecs_p1, tvecs_p1, K_p1, dist_coeffs,
+            lm_ref_vids=lm_ref_vids,
+        )
+        sol = _run_pca_stage(sol.x, max_nfev=35)
 
     state.push_undo()
     bind_pins_to_surface(mesh, state.pins)
+
+    f_scale_solved = float(np.clip(sol.x[focal_idx], 0.70, 1.45)) if use_focal else 1.0
+    if use_focal and abs(f_scale_solved - 1.0) > 1e-4:
+        _apply_focal_scale_to_camera_and_rays(cam, f_scale_solved, state)
+        for fd in frame_obs:
+            fd["K"][0, 0] *= f_scale_solved
+            fd["K"][1, 1] *= f_scale_solved
+
     beta_new = np.clip(sol.x[pose_dim:id_end], -3.0, 3.0)
-    state.identity_coeffs = [float(v) for v in beta_new]
-    apply_identity_coeffs(mesh, state.identity_coeffs, update_pins=False)
+    V_pca = V_neutral + np.tensordot(beta_new, basis_eff, axes=(0, 0))
 
     solved_alphas: List[np.ndarray] = []
     if e_cnt > 0:
@@ -961,12 +1832,75 @@ def auto_reshape_from_footage(
             a_start = id_end + m * e_cnt
             solved_alphas.append(np.clip(sol.x[a_start: a_start + e_cnt], 0.0, 1.0))
 
+    rvecs_sol = [sol.x[m * 6: m * 6 + 3].copy() for m in range(n_frames)]
+    tvecs_sol = [sol.x[m * 6 + 3: m * 6 + 6].copy() for m in range(n_frames)]
+    K_sol = [fd["K"] for fd in frame_obs]
+
+    # Pass 3: Symmetric Local Elastic RBF Polish (curated clean landmarks)
+    if progress_cb:
+        progress_cb(len(target_frames) + 1, len(target_frames) + 2, "Refining symmetric local surface fit...")
+
+    rbf_obs_list = []
+    ctrl_candidates = []
+    # Filter clean well-aligned landmarks for RBF polish (reject hairline/occluded outliers)
+    for m, fd in enumerate(frame_obs):
+        rv = rvecs_sol[m].reshape(3, 1)
+        tv = tvecs_sol[m].reshape(3, 1)
+        P_m = p0_per_f[m] + np.einsum("k,mkc->mc", beta_new, d_per_f[m])
+        if e_cnt > 0 and e_lm is not None:
+            P_expr_m = np.einsum("e,mec->mc", solved_alphas[m], e_lm)
+        else:
+            P_expr_m = np.zeros_like(P_m)
+        proj, _ = cv2.projectPoints(P_m + P_expr_m, rv, tv, fd["K"], dist_coeffs)
+        errs_m = np.linalg.norm(proj.reshape(-1, 2) - fd["obs_uv"], axis=1)
+        med_e = max(2.0, float(np.median(errs_m)))
+        clean_m = vis_mask[m] & (errs_m <= 2.5 * med_e)
+        if e_cnt == 0:
+            clean_m &= (~is_inner_lip)
+        if int(np.sum(clean_m)) < 12:
+            continue
+
+        pts_base_u = (P_m[clean_m]) / np.maximum(scale, 1e-6)
+        rbf_obs_list.append({
+            "frame_idx": m,
+            "pts_neu": p0_neu[clean_m],
+            "pts_base_unscaled": pts_base_u,
+            "pts_expr_scaled": P_expr_m[clean_m],
+            "obs_uv": fd["obs_uv"][clean_m],
+            "weights": lm_w[clean_m] * 0.65,
+        })
+        if len(ctrl_candidates) == 0:
+            # Prefer high-weight anatomical control centers (nose, eyes, brows, outer lips, cheekbones)
+            order = np.argsort(-lm_w[clean_m])
+            ctrl_candidates = p0_neu[clean_m][order]
+
+    ctrl_arr = np.asarray(ctrl_candidates, dtype=np.float64) if len(ctrl_candidates) > 0 else np.empty((0, 3), dtype=np.float64)
+    local_handles = _solve_local_elastic_rbf(
+        V_neutral,
+        V_pca,
+        scale,
+        frame_obs,
+        rvecs_sol,
+        tvecs_sol,
+        K_sol,
+        dist_coeffs,
+        ctrl_arr,
+        rbf_obs_list,
+        rigidity=max(rig_val, 2.5) if rig_val < 10.0 else rig_val,
+        lock_symmetry=use_sym,
+        n_iters=2,
+        is_auto=True,
+    )
+
+    state.identity_coeffs = [float(v) for v in beta_new]
+    state.local_reshape_handles = local_handles
+    apply_face_shape(mesh, state.identity_coeffs, local_handles=local_handles, lock_symmetry=use_sym, update_pins=False)
+
     max_alpha = float(max((float(np.max(a)) for a in solved_alphas), default=0.0))
     bs_node_active = existing_bs
     if e_cnt > 0 and (existing_bs is not None or max_alpha > 0.05):
         bs_node_active = _ensure_blendshape_node(mesh)
 
-    # Apply pose & expression at current frame (if detected) or first detected frame
     apply_m = 0
     for m, fd in enumerate(frame_obs):
         if fd["frame"] == cur_f:
@@ -985,8 +1919,8 @@ def auto_reshape_from_footage(
             cmds.currentTime(fd_apply["frame"], edit=True)
         _apply_frame_expression_weights(bs_node_active, exp_names, solved_alphas[apply_m], fd_apply["frame"], do_key)
 
-    rv_a = sol.x[apply_m * 6: apply_m * 6 + 3]
-    tv_a = sol.x[apply_m * 6 + 3: apply_m * 6 + 6].reshape(3, 1)
+    rv_a = rvecs_sol[apply_m]
+    tv_a = tvecs_sol[apply_m].reshape(3, 1)
     R_a, _ = cv2.Rodrigues(rv_a.reshape(3, 1))
     if fd_apply["frame"] != state.current_frame():
         cmds.currentTime(fd_apply["frame"], edit=True)
@@ -998,33 +1932,42 @@ def auto_reshape_from_footage(
 
     sync_pins_to_evaluated_mesh(mesh)
 
-    # Measure unweighted mean pixel error across sampled frames
-    P_id_final = p0_lm + np.einsum("k,mkc->mc", beta_new, d_lm)
+    # Measure unweighted mean pixel error across sampled frames on final deformed surface
+    face_h = max(1.0, float(V_neutral[:, 1].max() - V_neutral[:, 1].min()))
+    delta_loc_lm = eval_local_rbf_deltas(p0_neu, local_handles, max_disp=0.10 * face_h) * scale
     all_errs: List[float] = []
     for m, fd in enumerate(frame_obs):
-        P_final = P_id_final
+        P_final = p0_per_f[m] + np.einsum("k,mkc->mc", beta_new, d_per_f[m]) + delta_loc_lm
         if e_cnt > 0 and e_lm is not None:
             P_final = P_final + np.einsum("e,mec->mc", solved_alphas[m], e_lm)
-        rv_m = sol.x[m * 6: m * 6 + 3].reshape(3, 1)
-        tv_m = sol.x[m * 6 + 3: m * 6 + 6].reshape(3, 1)
+        rv_m = rvecs_sol[m].reshape(3, 1)
+        tv_m = tvecs_sol[m].reshape(3, 1)
         proj, _ = cv2.projectPoints(P_final, rv_m, tv_m, fd["K"], dist_coeffs)
         errs = np.linalg.norm(proj.reshape(-1, 2) - fd["obs_uv"], axis=1)
-        all_errs.extend(errs.tolist())
+        all_errs.extend(errs[vis_mask[m]].tolist())
 
     mean_err = float(np.mean(all_errs)) if all_errs else 0.0
     beta_norm = float(np.linalg.norm(beta_new))
     expr_summary = _format_top_expressions(exp_names, solved_alphas[apply_m]) if solved_alphas else ""
     expr_suffix = f" | Expr: {expr_summary}" if expr_summary else ""
+    fl_suffix = ""
+    if use_focal:
+        cam_shapes = cmds.listRelatives(cam, shapes=True, type="camera") or []
+        if cam_shapes:
+            fl_now = float(cmds.getAttr(f"{cam_shapes[0]}.focalLength"))
+            fl_suffix = f" | FL: {fl_now:.1f}mm"
+    el_suffix = f" + {len(local_handles)} RBF" if local_handles else ""
+
     if progress_cb:
-        progress_cb(len(target_frames) + 1, len(target_frames) + 1, "Auto-Reshape done!")
+        progress_cb(len(target_frames) + 2, len(target_frames) + 2, "Auto-Reshape done!")
     try:
         omui2.M3dView.active3dView().refresh(False, True)
     except Exception:
         pass
 
     msg = (
-        f"Auto-Reshaped '{mesh}' ({len(frame_obs)} frame(s), {len(lm_slots)} landmarks) | "
-        f"Err: {mean_err:.1f} px | Shape ||b||={beta_norm:.2f}{expr_suffix}"
+        f"Auto-Reshaped '{mesh}' ({backend_used}, {len(frame_obs)}f, {len(p0_neu)} pts{el_suffix}) | "
+        f"Err: {mean_err:.1f} px | ||b||={beta_norm:.2f}{fl_suffix}{expr_suffix}"
     )
     state.last_status = msg
     state.save_to_scene()

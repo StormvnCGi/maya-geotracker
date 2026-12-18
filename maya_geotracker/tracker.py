@@ -11,6 +11,7 @@ Upgrades over basic vertex tracking:
 
 import os
 import re
+from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -41,6 +42,25 @@ _MESH_TOPO_CACHE: Dict[str, Tuple[int, int, np.ndarray, np.ndarray]] = {}
 def clear_mesh_cache() -> None:
     """Clear cached mesh triangle topology arrays."""
     _MESH_TOPO_CACHE.clear()
+
+
+@contextmanager
+def _suspend_viewport_refresh():
+    """Suspend intermediate Maya viewport redraws while stepping/solving frames."""
+    suspended = False
+    try:
+        cmds.refresh(suspend=True)
+        suspended = True
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        if suspended:
+            try:
+                cmds.refresh(suspend=False)
+            except Exception:
+                pass
 
 
 def _get_cached_mesh_topology(
@@ -997,7 +1017,7 @@ def _apply_and_key_focal_scale(camera_transform: str, f_scale: float, frame: int
         return
     cam_s = cam_shapes[0]
     old_fl = float(cmds.getAttr(f"{cam_s}.focalLength"))
-    new_fl = float(np.clip(old_fl * f_scale, 8.0, 400.0))
+    new_fl = float(np.clip(old_fl * f_scale, 14.0, 250.0))
     cmds.setAttr(f"{cam_s}.focalLength", new_fl)
     cmds.setKeyframe(cam_s, attribute="focalLength", time=frame, value=new_fl)
 
@@ -1015,32 +1035,33 @@ def track_step(
     img_plane: Optional[str] = None,
     rigid_session=None,
 ) -> Tuple[bool, int, str]:
-    ok, R_next, t_next, f_scale, n_inliers, msg = _solve_step_pose(
-        mesh_transform,
-        camera_transform,
-        gray_prev,
-        gray_next,
-        frame_prev,
-        frame_next,
-        track_mode=track_mode,
-        pyr_prev=pyr_prev,
-        pyr_next=pyr_next,
-        img_plane=img_plane,
-        rigid_session=rigid_session,
-    )
-    if not ok or R_next is None or t_next is None:
-        return False, n_inliers, msg
-    if state_mod.GeoTrackerState.instance().track_focal_length:
-        _apply_and_key_focal_scale(camera_transform, f_scale, frame_next)
-    animated_node = camera_utils.apply_cv_pose(
-        mesh_transform, camera_transform, R_next, t_next, track_mode=track_mode
-    )
-    attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
-    cmds.setKeyframe(animated_node, attribute=attrs)
-    try:
-        cmds.keyframe(animated_node, attribute=attrs, time=(frame_next, frame_next), edit=True, tickDrawSpecial=False)
-    except Exception:
-        pass
+    with _suspend_viewport_refresh():
+        ok, R_next, t_next, f_scale, n_inliers, msg = _solve_step_pose(
+            mesh_transform,
+            camera_transform,
+            gray_prev,
+            gray_next,
+            frame_prev,
+            frame_next,
+            track_mode=track_mode,
+            pyr_prev=pyr_prev,
+            pyr_next=pyr_next,
+            img_plane=img_plane,
+            rigid_session=rigid_session,
+        )
+        if not ok or R_next is None or t_next is None:
+            return False, n_inliers, msg
+        if state_mod.GeoTrackerState.instance().track_focal_length:
+            _apply_and_key_focal_scale(camera_transform, f_scale, frame_next)
+        animated_node = camera_utils.apply_cv_pose(
+            mesh_transform, camera_transform, R_next, t_next, track_mode=track_mode
+        )
+        attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
+        cmds.setKeyframe(animated_node, attribute=attrs)
+        try:
+            cmds.keyframe(animated_node, attribute=attrs, time=(frame_next, frame_next), edit=True, tickDrawSpecial=False)
+        except Exception:
+            pass
     return True, n_inliers, msg
 
 
@@ -1107,6 +1128,11 @@ def track_range(
                 track_mode=mode, pyr_prev=pyr_prev, pyr_next=pyr_next,
                 img_plane=img_plane, rigid_session=rigid_session,
             )
+            if ok:
+                try:
+                    omui2.M3dView.active3dView().refresh(False, True)
+                except Exception:
+                    pass
             state.last_status = msg
             if progress_cb:
                 progress_cb(i + 1, total_steps, msg)
@@ -1116,10 +1142,6 @@ def track_range(
 
             tracked_count += 1
             gray_prev, pyr_prev = gray_next, pyr_next
-            try:
-                omui2.M3dView.active3dView().refresh(False, True)
-            except Exception:
-                pass
     finally:
         state.tracking_active = False
         state.cancel_tracking = False
@@ -1151,20 +1173,21 @@ def refine_between_pin_keyframes(
     if not img_plane:
         return False, f"No Image Plane found on camera '{cam}'."
 
-    # Snapshot exact keyed poses at all Pin Keyframes before refining
-    pinned_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
-    for pf in pinned:
-        cmds.currentTime(pf, edit=True)
-        pinned_poses[pf] = camera_utils.get_object_to_cv_cam(mesh, cam)
-
-    total_ops = sum(max(0, pinned[i + 1] - pinned[i] - 1) * 2 for i in range(len(pinned) - 1))
-    done_ops = 0
-
     state.tracking_active = True
     state.cancel_tracking = False
     state.notify()
 
     try:
+        with _suspend_viewport_refresh():
+            # Snapshot exact keyed poses at all Pin Keyframes before refining
+            pinned_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+            for pf in pinned:
+                cmds.currentTime(pf, edit=True)
+                pinned_poses[pf] = camera_utils.get_object_to_cv_cam(mesh, cam)
+
+        total_ops = sum(max(0, pinned[i + 1] - pinned[i] - 1) * 2 for i in range(len(pinned) - 1))
+        done_ops = 0
+
         for seg_idx in range(len(pinned) - 1):
             f_start = pinned[seg_idx]
             f_end = pinned[seg_idx + 1]
@@ -1182,55 +1205,55 @@ def refine_between_pin_keyframes(
                 grays[f] = g
                 pyrs[f] = pyr
 
-            # 1. Forward pass: f_start -> f_end - 1 (explicitly chaining prev pose so old keys never overwrite)
             mode = state.track_mode
             use_rigid = str(getattr(state, "track_engine", "hybrid_xfeat")) != "lk"
-            if use_rigid:
-                from maya_geotracker import rigid_tracker
-                fwd_session = rigid_tracker.RigidTrackSession()
-            else:
-                fwd_session = None
 
-            fwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_start: pinned_poses[f_start]}
-            for f in range(f_start, f_end - 1):
-                if state.cancel_tracking:
-                    return True, "Refine cancelled."
-                ok, R_n, t_n, _fsc, _inl, msg = _solve_step_pose(
-                    mesh, cam, grays[f], grays[f + 1], f, f + 1,
-                    override_prev_pose=fwd_poses[f], track_mode=mode,
-                    pyr_prev=pyrs[f], pyr_next=pyrs[f + 1],
-                    img_plane=img_plane, rigid_session=fwd_session,
-                )
-                if not ok or R_n is None or t_n is None:
-                    return False, f"Forward refine failed at {f}->{f+1}: {msg}"
-                fwd_poses[f + 1] = (R_n, t_n)
-                done_ops += 1
-                if progress_cb:
-                    progress_cb(done_ops, max(1, total_ops), f"[Refine Fwd] {msg}")
+            # Phase 1 & 2 (Forward & Backward passes): keep viewport redraws suspended for zero flicker
+            with _suspend_viewport_refresh():
+                if use_rigid:
+                    from maya_geotracker import rigid_tracker
+                    fwd_session = rigid_tracker.RigidTrackSession()
+                else:
+                    fwd_session = None
 
-            # 2. Backward pass: f_end -> f_start + 1 (explicitly chaining prev pose)
-            bwd_session = rigid_tracker.RigidTrackSession() if use_rigid else None
-            bwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_end: pinned_poses[f_end]}
-            for f in range(f_end, f_start + 1, -1):
-                if state.cancel_tracking:
-                    return True, "Refine cancelled."
-                ok, R_n, t_n, _fsc, _inl, msg = _solve_step_pose(
-                    mesh, cam, grays[f], grays[f - 1], f, f - 1,
-                    override_prev_pose=bwd_poses[f], track_mode=mode,
-                    pyr_prev=pyrs[f], pyr_next=pyrs[f - 1],
-                    img_plane=img_plane, rigid_session=bwd_session,
-                )
-                if not ok or R_n is None or t_n is None:
-                    return False, f"Backward refine failed at {f}->{f-1}: {msg}"
-                bwd_poses[f - 1] = (R_n, t_n)
-                done_ops += 1
-                if progress_cb:
-                    progress_cb(done_ops, max(1, total_ops), f"[Refine Bwd] {msg}")
+                fwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_start: pinned_poses[f_start]}
+                for f in range(f_start, f_end - 1):
+                    if state.cancel_tracking:
+                        return True, "Refine cancelled."
+                    ok, R_n, t_n, _fsc, _inl, msg = _solve_step_pose(
+                        mesh, cam, grays[f], grays[f + 1], f, f + 1,
+                        override_prev_pose=fwd_poses[f], track_mode=mode,
+                        pyr_prev=pyrs[f], pyr_next=pyrs[f + 1],
+                        img_plane=img_plane, rigid_session=fwd_session,
+                    )
+                    if not ok or R_n is None or t_n is None:
+                        return False, f"Forward refine failed at {f}->{f+1}: {msg}"
+                    fwd_poses[f + 1] = (R_n, t_n)
+                    done_ops += 1
+                    if progress_cb:
+                        progress_cb(done_ops, max(1, total_ops), f"[Refine Fwd] {msg}")
 
-            # 3. Smoothly blend Forward & Backward poses with Quaternion SLERP
+                bwd_session = rigid_tracker.RigidTrackSession() if use_rigid else None
+                bwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_end: pinned_poses[f_end]}
+                for f in range(f_end, f_start + 1, -1):
+                    if state.cancel_tracking:
+                        return True, "Refine cancelled."
+                    ok, R_n, t_n, _fsc, _inl, msg = _solve_step_pose(
+                        mesh, cam, grays[f], grays[f - 1], f, f - 1,
+                        override_prev_pose=bwd_poses[f], track_mode=mode,
+                        pyr_prev=pyrs[f], pyr_next=pyrs[f - 1],
+                        img_plane=img_plane, rigid_session=bwd_session,
+                    )
+                    if not ok or R_n is None or t_n is None:
+                        return False, f"Backward refine failed at {f}->{f-1}: {msg}"
+                    bwd_poses[f - 1] = (R_n, t_n)
+                    done_ops += 1
+                    if progress_cb:
+                        progress_cb(done_ops, max(1, total_ops), f"[Refine Bwd] {msg}")
+
+            # Phase 3: Smoothly blend Forward & Backward poses with Quaternion SLERP + clean live preview
             attrs = ["tx", "ty", "tz", "rx", "ry", "rz"]
             for f in range(f_start, f_end + 1):
-                cmds.currentTime(f, edit=True)
                 is_pin = (f == f_start or f == f_end)
                 if f == f_start:
                     R_blend, t_blend = pinned_poses[f_start]
@@ -1246,23 +1269,37 @@ def refine_between_pin_keyframes(
                     slerp = Slerp([0.0, 1.0], Rotation.from_matrix([R_f, R_b]))
                     R_blend = slerp([w]).as_matrix()[0]
 
-                animated_node = camera_utils.apply_cv_pose(mesh, cam, R_blend, t_blend, track_mode=mode)
-                cmds.setKeyframe(animated_node, attribute=attrs)
-                # Mark Pin Keyframes as special yellow/gold ticks on Maya's Time Slider!
+                with _suspend_viewport_refresh():
+                    cmds.currentTime(f, edit=True)
+                    animated_node = camera_utils.apply_cv_pose(mesh, cam, R_blend, t_blend, track_mode=mode)
+                    cmds.setKeyframe(animated_node, attribute=attrs)
+                    # Mark Pin Keyframes as special yellow/gold ticks on Maya's Time Slider!
+                    try:
+                        cmds.keyframe(animated_node, attribute=attrs, time=(f, f), edit=True, tickDrawSpecial=is_pin)
+                    except Exception:
+                        pass
+
                 try:
-                    cmds.keyframe(animated_node, attribute=attrs, time=(f, f), edit=True, tickDrawSpecial=is_pin)
+                    omui2.M3dView.active3dView().refresh(False, True)
                 except Exception:
                     pass
+                if progress_cb:
+                    progress_cb(done_ops, max(1, total_ops), f"[Refine Blend] Frame {f}/{f_end}")
 
             # Light 3-frame de-jitter pass inside the refined segment while keeping Pin Keyframes exact
             if span >= 5:
-                smooth_mesh_animation(
-                    state.active_target_node(), f_start, f_end, window=3, preserve_pinned_frames=True
-                )
+                with _suspend_viewport_refresh():
+                    smooth_mesh_animation(
+                        state.active_target_node(), f_start, f_end, window=3, preserve_pinned_frames=True
+                    )
     finally:
         state.tracking_active = False
         state.cancel_tracking = False
         state.notify()
+        try:
+            omui2.M3dView.active3dView().refresh(False, True)
+        except Exception:
+            pass
 
     return True, f"Refined {len(pinned) - 1} segment(s) between Pin Keyframes {pinned}."
 

@@ -73,9 +73,12 @@ class GeoTrackerState:
         self.blendshape_targets: List[str] = []
         self.face_neutral_frame: int = 1
         self.identity_coeffs: List[float] = []
+        self.local_reshape_handles: List[dict] = []
         self.live_reshape_face: bool = False
         self.reshape_rigidity: float = 3.5
-        self.reshape_fit_expressions: bool = True
+        self.reshape_fit_expressions: bool = False
+        self.reshape_lock_symmetry: bool = True
+        self.reshape_estimate_focal: bool = False
 
         # v0.9.5: Open-Source 3D Rigid Object Tracking Suite (XFeat ONNX + SRT3D Silhouette)
         self.track_engine: str = "hybrid_xfeat"
@@ -180,6 +183,8 @@ class GeoTrackerState:
             ],
             "targets_by_frame": copy.deepcopy(self.targets_by_frame),
             "identity_coeffs": list(self.identity_coeffs),
+            "local_reshape_handles": copy.deepcopy(self.local_reshape_handles),
+            "reshape_lock_symmetry": bool(self.reshape_lock_symmetry),
             "bs_node": bs if bs_weights is not None else "",
             "bs_weights": bs_weights,
         }
@@ -195,14 +200,24 @@ class GeoTrackerState:
         self.hover_pin_id = None
 
         prev_coeffs = list(self.identity_coeffs)
+        prev_handles = copy.deepcopy(self.local_reshape_handles)
+        prev_sym = bool(self.reshape_lock_symmetry)
         new_coeffs = list(snap.get("identity_coeffs", []))
-        if new_coeffs != prev_coeffs:
+        new_handles = copy.deepcopy(snap.get("local_reshape_handles", []))
+        new_sym = bool(snap.get("reshape_lock_symmetry", self.reshape_lock_symmetry))
+        if new_coeffs != prev_coeffs or new_handles != prev_handles or new_sym != prev_sym:
             self.identity_coeffs = new_coeffs
+            self.local_reshape_handles = new_handles
+            self.reshape_lock_symmetry = new_sym
             if self.mesh_transform and cmds.objExists(self.mesh_transform):
                 try:
                     from maya_geotracker import face_reshape
-                    face_reshape.apply_identity_coeffs(
-                        self.mesh_transform, new_coeffs, update_pins=False
+                    face_reshape.apply_face_shape(
+                        self.mesh_transform,
+                        new_coeffs,
+                        local_handles=new_handles,
+                        lock_symmetry=new_sym,
+                        update_pins=False,
                     )
                 except Exception:
                     pass
@@ -408,9 +423,12 @@ class GeoTrackerState:
             "blendshape_targets": list(self.blendshape_targets),
             "face_neutral_frame": int(self.face_neutral_frame),
             "identity_coeffs": [float(v) for v in self.identity_coeffs],
+            "local_reshape_handles": copy.deepcopy(self.local_reshape_handles),
             "live_reshape_face": bool(self.live_reshape_face),
             "reshape_rigidity": float(self.reshape_rigidity),
             "reshape_fit_expressions": bool(self.reshape_fit_expressions),
+            "reshape_lock_symmetry": bool(self.reshape_lock_symmetry),
+            "reshape_estimate_focal": bool(self.reshape_estimate_focal),
             "track_engine": str(self.track_engine),
         }
 
@@ -469,11 +487,17 @@ class GeoTrackerState:
         self.blendshape_targets = [str(t) for t in payload.get("blendshape_targets", []) if t]
         self.face_neutral_frame = int(payload.get("face_neutral_frame", 1) if payload.get("face_neutral_frame") is not None else 1)
         self.identity_coeffs = [float(v) for v in payload.get("identity_coeffs", [])]
+        raw_handles = payload.get("local_reshape_handles", [])
+        self.local_reshape_handles = copy.deepcopy(raw_handles) if isinstance(raw_handles, list) else []
         self.live_reshape_face = bool(payload.get("live_reshape_face", False))
         rig = float(payload.get("reshape_rigidity", 3.5) or 3.5)
         self.reshape_rigidity = rig if rig > 0.0 else 3.5
-        fit_expr = payload.get("reshape_fit_expressions", True)
-        self.reshape_fit_expressions = True if fit_expr is None else bool(fit_expr)
+        fit_expr = payload.get("reshape_fit_expressions", False)
+        self.reshape_fit_expressions = False if fit_expr is None else bool(fit_expr)
+        lock_sym = payload.get("reshape_lock_symmetry", True)
+        self.reshape_lock_symmetry = True if lock_sym is None else bool(lock_sym)
+        est_fl = payload.get("reshape_estimate_focal", False)
+        self.reshape_estimate_focal = False if est_fl is None else bool(est_fl)
         eng = str(payload.get("track_engine", "hybrid_xfeat") or "hybrid_xfeat")
         self.track_engine = eng if eng in TRACK_ENGINES else "hybrid_xfeat"
 
@@ -483,6 +507,45 @@ class GeoTrackerState:
         self.hover_pin_id = None
         self._undo_stack.clear()
         self._redo_stack.clear()
+
+    def reset_scene_state(self) -> None:
+        """Reset all per-scene state back to defaults when opening a fresh/empty scene."""
+        self.pins.clear()
+        self.targets_by_frame.clear()
+        self._next_pin_id = 1
+        self.active_pin_id = None
+        self.hover_pin_id = None
+        self.mesh_transform = ""
+        self.camera_transform = ""
+        self.track_mode = "object"
+        self.estimate_focal = False
+        self.excluded_faces = []
+        self.mask_2d_path = ""
+        self.mask_2d_invert = False
+        self.mask_2d_sequence_mode = False
+        self.mask_2d_feather_px = 0
+        self.mask_2d_keyframes = []
+        self.occlusion_meshes = []
+        self.locked_axes = {a: False for a in AXIS_NAMES}
+        self.lens_k1 = 0.0
+        self.lens_k2 = 0.0
+        self.track_focal_length = False
+        self.frame_confidence = {}
+        self.blendshape_node = ""
+        self.blendshape_targets = []
+        self.face_neutral_frame = 1
+        self.identity_coeffs = []
+        self.local_reshape_handles = []
+        self.live_reshape_face = False
+        self.reshape_rigidity = 3.5
+        self.reshape_fit_expressions = False
+        self.reshape_lock_symmetry = True
+        self.reshape_estimate_focal = False
+        self.track_engine = "hybrid_xfeat"
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self.last_mean_error = 0.0
+        self.last_status = "Ready. Load footage/video or pick a mesh & camera."
 
     def _get_or_create_storage_node(self, create: bool = False) -> Optional[str]:
         """Use a native Maya `network` node for storage so saved pins NEVER turn into unknownDag."""
@@ -509,6 +572,7 @@ class GeoTrackerState:
             or self.occlusion_meshes
             or self.blendshape_node
             or self.identity_coeffs
+            or self.local_reshape_handles
         )
         node = self._get_or_create_storage_node(create=need_node)
         if not node or not cmds.objExists(node):

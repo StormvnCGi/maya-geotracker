@@ -1028,62 +1028,107 @@ def solve_rigid_step_pose(
         if n_lk_matches >= 6:
             lk_p0, _ = cv2.projectPoints(lk_obj, rvec_prev, tvec_prev, K_prev, dist_coeffs)
             median_lk_disp = float(np.median(np.linalg.norm(lk_img - lk_p0.reshape(-1, 2), axis=1)))
-        lk_healthy = (n_lk_matches >= 25) and (median_lk_disp < 12.0)
+
+        # Speed-invariant geometric LK health check (independent of pixel displacement speed)
+        n_lk_inliers = 0
+        lk_inlier_ratio = 0.0
+        if n_lk_matches >= 12:
+            ok_lk_pnp, _rv_lk, _tv_lk, inl_lk = cv2.solvePnPRansac(
+                lk_obj,
+                lk_img,
+                K_prev,
+                dist_coeffs,
+                rvec=rvec_prev.copy(),
+                tvec=tvec_prev.copy(),
+                useExtrinsicGuess=True,
+                iterationsCount=120,
+                reprojectionError=2.0,
+                confidence=0.99,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if (not ok_lk_pnp) or inl_lk is None or len(inl_lk) < 15:
+                ok_lk_pnp, _rv_lk, _tv_lk, inl_lk = cv2.solvePnPRansac(
+                    lk_obj,
+                    lk_img,
+                    K_prev,
+                    dist_coeffs,
+                    useExtrinsicGuess=False,
+                    iterationsCount=120,
+                    reprojectionError=2.0,
+                    confidence=0.99,
+                    flags=cv2.SOLVEPNP_EPNP,
+                )
+            if ok_lk_pnp and inl_lk is not None:
+                n_lk_inliers = int(len(inl_lk))
+                lk_inlier_ratio = float(n_lk_inliers) / float(max(1, n_lk_matches))
+        lk_healthy = (n_lk_inliers >= 25) and (lk_inlier_ratio >= 0.40)
 
         xf = get_xfeat_engine()
         xf_label = "XFeat" if getattr(xf, "is_onnx", False) else "AKAZE"
         roi = _compute_mesh_roi(mesh_mask_prev, img_w, img_h, track_mode)
 
-        k0, d0, _s0 = xf.extract(bgr_prev, roi=roi, cache_key=f"{base_key}:{frame_prev}")
-        k1, d1, _s1 = xf.extract(bgr_next, roi=roi, cache_key=f"{base_key}:{frame_next}")
+        is_pinned_prev = state.is_frame_pinned(frame_prev)
+        can_add_anchor = is_pinned_prev or (len(session.anchors) == 0) or (lk_healthy and n_lk_inliers >= 40)
+        need_xfeat_f2f = not (lk_healthy and n_lk_inliers >= 40)
 
-        # Keep frame_prev keypoints lying inside unmasked mesh silhouette
-        if len(k0) > 0:
-            ux0 = np.clip(np.round(k0[:, 0]).astype(np.int32), 0, img_w - 1)
-            vy0 = np.clip(np.round(k0[:, 1]).astype(np.int32), 0, img_h - 1)
-            er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-            er_mask = cv2.erode(mesh_mask_prev, er_k)
-            if cv2.countNonZero(er_mask) < 120:
-                er_mask = mesh_mask_prev
-            in_mesh = er_mask[vy0, ux0] > 127
-            if occ_prev is not None:
-                in_mesh &= (occ_prev[vy0, ux0] == 0)
-            k0_m = k0[in_mesh]
-            d0_m = d0[in_mesh]
+        k0 = np.empty((0, 2), dtype=np.float32)
+        d0 = np.empty((0, 64), dtype=np.float32)
+        obj_k0 = np.empty((0, 3), dtype=np.float64)
+        k0_3d_2d = np.empty((0, 2), dtype=np.float32)
+        d0_3d = np.empty((0, 64), dtype=np.float32)
+
+        if can_add_anchor or need_xfeat_f2f:
+            k0, d0, _s0 = xf.extract(bgr_prev, roi=roi, cache_key=f"{base_key}:{frame_prev}")
+            # Keep frame_prev keypoints lying inside unmasked mesh silhouette
+            if len(k0) > 0:
+                ux0 = np.clip(np.round(k0[:, 0]).astype(np.int32), 0, img_w - 1)
+                vy0 = np.clip(np.round(k0[:, 1]).astype(np.int32), 0, img_h - 1)
+                er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                er_mask = cv2.erode(mesh_mask_prev, er_k)
+                if cv2.countNonZero(er_mask) < 120:
+                    er_mask = mesh_mask_prev
+                in_mesh = er_mask[vy0, ux0] > 127
+                if occ_prev is not None:
+                    in_mesh &= (occ_prev[vy0, ux0] == 0)
+                k0_m = k0[in_mesh]
+                d0_m = d0[in_mesh]
+            else:
+                k0_m = np.empty((0, 2), dtype=np.float32)
+                d0_m = np.empty((0, d0.shape[1] if d0.ndim == 2 else 64), dtype=np.float32)
+
+            # Raycast matched-mesh XFeat points onto 3D surface at frame_prev
+            if len(k0_m) >= 6:
+                obj_k0, _img_k0, valid_k0 = tracker.raycast_2d_points_to_mesh(
+                    k0_m,
+                    mesh_transform,
+                    camera_transform,
+                    K_prev,
+                    excluded_faces=state.excluded_faces,
+                    occlusion_meshes=state.occlusion_meshes,
+                    dist_coeffs=dist_coeffs,
+                    min_ndotv=0.20,
+                    return_normals=False,
+                    override_pose=(R_prev, t_prev),
+                )
+                k0_3d_2d = k0_m[valid_k0]
+                d0_3d = d0_m[valid_k0]
+
+            # Register Keyframe Anchor only from trusted frames (pinned, first frame, or high-inlier LK)
+            if can_add_anchor:
+                session.maybe_add_anchor(
+                    frame_prev,
+                    R_prev,
+                    t_prev,
+                    obj_k0,
+                    d0_3d,
+                    is_pinned=is_pinned_prev,
+                )
+
+        if need_xfeat_f2f or len(session.anchors) > 0:
+            k1, d1, _s1 = xf.extract(bgr_next, roi=roi, cache_key=f"{base_key}:{frame_next}")
         else:
-            k0_m = np.empty((0, 2), dtype=np.float32)
-            d0_m = np.empty((0, d0.shape[1] if d0.ndim == 2 else 64), dtype=np.float32)
-
-        # Raycast matched-mesh XFeat points onto 3D surface at frame_prev
-        if len(k0_m) >= 6:
-            obj_k0, _img_k0, valid_k0 = tracker.raycast_2d_points_to_mesh(
-                k0_m,
-                mesh_transform,
-                camera_transform,
-                K_prev,
-                excluded_faces=state.excluded_faces,
-                occlusion_meshes=state.occlusion_meshes,
-                dist_coeffs=dist_coeffs,
-                min_ndotv=0.20,
-                return_normals=False,
-                override_pose=(R_prev, t_prev),
-            )
-            k0_3d_2d = k0_m[valid_k0]
-            d0_3d = d0_m[valid_k0]
-        else:
-            obj_k0 = np.empty((0, 3), dtype=np.float64)
-            k0_3d_2d = np.empty((0, 2), dtype=np.float32)
-            d0_3d = np.empty((0, d0.shape[1] if d0.ndim == 2 else 64), dtype=np.float32)
-
-        # Register Keyframe Anchor on first frame, Pin Keyframe, or large view-angle change
-        session.maybe_add_anchor(
-            frame_prev,
-            R_prev,
-            t_prev,
-            obj_k0,
-            d0_3d,
-            is_pinned=state.is_frame_pinned(frame_prev),
-        )
+            k1 = np.empty((0, 2), dtype=np.float32)
+            d1 = np.empty((0, 64), dtype=np.float32)
 
         # Zero-motion / duplicate-frame guard: trust exact LK without noisy neural/anchor jitter
         if lk_healthy and median_lk_disp < 0.02:
@@ -1095,13 +1140,13 @@ def solve_rigid_step_pose(
             rvec_cur, tvec_cur = rvec_prev.copy(), tvec_prev.copy()
             R_cur = R_prev.copy()
         else:
-            # 1B. Match frame_prev -> frame_next via XFeat MNN (spatial-gated first when LK healthy)
+            # 1B. Match frame_prev -> frame_next via XFeat MNN only when LK needs backup (< 40 inliers or unhealthy)
             xf_obj = np.empty((0, 3), dtype=np.float64)
             xf_img = np.empty((0, 2), dtype=np.float64)
             xf_polished = np.empty((0,), dtype=bool)
             median_disp = median_lk_disp
 
-            if len(obj_k0) >= 6 and len(k1) >= 6:
+            if need_xfeat_f2f and len(obj_k0) >= 6 and len(k1) >= 6:
                 local_gate = max(48.0, 0.08 * float(max(img_w, img_h))) if lk_healthy else None
                 idx0, idx1, _sims = match_descriptors_mnn(
                     d0_3d,
@@ -1159,8 +1204,8 @@ def solve_rigid_step_pose(
 
             # 1C. Adaptive Fusion: preserve sub-pixel LK accuracy when healthy, let XFeat lead on fast/blur shots
             if lk_healthy:
-                if n_lk_matches >= 45:
-                    # Sub-pixel LK already has dense coverage: avoid 800x600 grid wobble on planar surfaces
+                if n_lk_inliers >= 40:
+                    # Sub-pixel LK already has dense geometric consensus: avoid 800x600 grid wobble
                     obj_feat, img_feat = lk_obj, lk_img
                     w_feat = np.ones(n_lk_matches, dtype=np.float64)
                 elif n_xfeat_matches > 0:
@@ -1242,9 +1287,9 @@ def solve_rigid_step_pose(
             rvec_cur, tvec_cur = rvec_p, tvec_p
             R_cur, _ = cv2.Rodrigues(rvec_cur)
 
-            # 1D. Drift-triggered Keyframe Anchors: silent when sub-pixel LK is tight (<3.5px drift),
-            # engages automatically if LK drifts > 3.5px or when LK is sparse/blurred.
-            w_anchor = 0.25 if (lk_healthy and n_lk_matches >= 45) else (0.35 if lk_healthy else 0.65)
+            # 1D. Coherent-drift gated Keyframe Anchors: ignore random XFeat grid scatter,
+            # engage only when systematic coherent drift exceeds threshold or LK is weak/sparse.
+            w_anchor = 0.22 if (lk_healthy and n_lk_inliers >= 40) else (0.35 if lk_healthy else 0.60)
             anchor = session.get_best_anchor(R_cur, skip_frame=frame_prev, max_angle_deg=42.0)
             if anchor is not None and len(k1) >= 6:
                 proj_a, _ = cv2.projectPoints(anchor["obj_pts"], rvec_cur, tvec_cur, K_next, dist_coeffs)
@@ -1261,7 +1306,8 @@ def solve_rigid_step_pose(
                 if len(ia0) >= 6:
                     cand_obj = anchor["obj_pts"][ia0]
                     cand_img = k1[ia1].astype(np.float64)
-                    err_a = np.linalg.norm(proj_a[ia0] - cand_img, axis=1)
+                    proj_matched = proj_a[ia0]
+                    err_a = np.linalg.norm(proj_matched - cand_img, axis=1)
                     keep_a = err_a <= (6.0 if lk_healthy else 8.0)
                     if occ_next is not None:
                         ax = np.clip(np.round(cand_img[:, 0]).astype(np.int32), 0, img_w - 1)
@@ -1270,9 +1316,18 @@ def solve_rigid_step_pose(
                     if int(np.sum(keep_a)) >= 6:
                         med_a = float(np.median(err_a[keep_a]))
                         keep_a &= (err_a <= max(2.5, 2.0 * med_a))
-                    if int(np.sum(keep_a)) >= 6:
-                        # Only inject anchors when LK is weak OR cumulative drift exceeds 3.5 px
-                        if (not lk_healthy) or (n_lk_matches < 45) or (med_a > 3.5):
+                    n_keep_a = int(np.sum(keep_a))
+                    if n_keep_a >= 8:
+                        coherent_drift = float(
+                            np.linalg.norm(np.median(cand_img[keep_a] - proj_matched[keep_a], axis=0))
+                        )
+                        drift_thresh = max(4.5, 0.003 * float(max(img_w, img_h)))
+                        inject_anchors = (
+                            (not lk_healthy)
+                            or (n_lk_inliers < 40 and coherent_drift >= 2.5)
+                            or (n_keep_a >= 12 and coherent_drift >= drift_thresh)
+                        )
+                        if inject_anchors:
                             sel_obj = cand_obj[keep_a]
                             sel_img = cand_img[keep_a]
                             sel_sim = asims[keep_a]

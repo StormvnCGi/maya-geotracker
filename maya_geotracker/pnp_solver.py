@@ -148,9 +148,9 @@ def solve_pose_and_focal(
     t_init: np.ndarray,
     dist_coeffs: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
-    """Jointly optimize 6-DoF pose AND focal length scale factor (requires >= 4 pins)."""
+    """Jointly optimize 6-DoF pose AND focal length scale factor (requires >= 6 pins)."""
     R_pnp, t_pnp, errs_pnp = solve_pose_from_pins(obj_pts, img_pts, K_init, R_init, t_init, dist_coeffs)
-    if len(obj_pts) < 4:
+    if len(obj_pts) < 6:
         return R_pnp, t_pnp, 1.0, errs_pnp
 
     rv0 = _matrix_to_rodrigues(R_pnp)
@@ -160,7 +160,7 @@ def solve_pose_and_focal(
     def residuals(params: np.ndarray) -> np.ndarray:
         rv = params[:3]
         tv = params[3:6]
-        f_scale = float(np.clip(params[6], 0.2, 5.0))
+        f_scale = float(np.clip(params[6], 0.85, 1.15))
         K_test = K_init.copy()
         K_test[0, 0] *= f_scale
         K_test[1, 1] *= f_scale
@@ -168,17 +168,19 @@ def solve_pose_and_focal(
             obj_pts, rv.reshape(3, 1), tv.reshape(3, 1), K_test, dist_coeffs
         )
         reproj = (proj.reshape(-1, 2) - img_pts).flatten()
-        prior = np.array([(f_scale - 1.0) * 0.5], dtype=np.float64)
+        prior = np.array([(f_scale - 1.0) * 3.0], dtype=np.float64)
         return np.concatenate([reproj, prior])
 
     res = least_squares(residuals, x0, method="lm", max_nfev=80)
-    f_scale = float(np.clip(res.x[6], 0.2, 5.0))
+    f_scale = float(np.clip(res.x[6], 0.85, 1.15))
     K_new = K_init.copy()
     K_new[0, 0] *= f_scale
     K_new[1, 1] *= f_scale
     R_new = _rodrigues_to_matrix(res.x[:3])
     t_new = res.x[3:6].reshape(3, 1)
     errs = _compute_reprojection_errors(obj_pts, img_pts, R_new, t_new, K_new, dist_coeffs)
+    if float(np.mean(errs)) + 0.25 >= float(np.mean(errs_pnp)):
+        return R_pnp, t_pnp, 1.0, errs_pnp
     return R_new, t_new, f_scale, errs
 
 
@@ -243,6 +245,9 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
                 multi_frame=False,
                 keyframe=keyframe or state.auto_keyframe,
                 fit_expressions=state.reshape_fit_expressions,
+                lock_symmetry=state.reshape_lock_symmetry,
+                estimate_focal=state.reshape_estimate_focal,
+                fast_interactive=True,
             )
             return ok, mean_err
 
@@ -260,16 +265,17 @@ def solve_current_state(keyframe: bool = False) -> Tuple[bool, float]:
     dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
 
     focal_note = ""
-    if state.estimate_focal and len(active_pins) >= 4:
+    if state.estimate_focal and len(active_pins) >= 6:
         R_new, t_new, f_scale, errs = solve_pose_and_focal(obj_pts, img_pts, K, R_init, t_init, dist_coeffs)
         cam_shapes = cmds.listRelatives(state.camera_transform, shapes=True, type="camera") or []
         if cam_shapes and abs(f_scale - 1.0) > 1e-4:
-            old_fl = cmds.getAttr(f"{cam_shapes[0]}.focalLength")
-            new_fl = float(np.clip(old_fl * f_scale, 8.0, 400.0))
+            old_fl = float(cmds.getAttr(f"{cam_shapes[0]}.focalLength"))
+            new_fl = float(np.clip(old_fl * f_scale, 18.0, 200.0))
+            actual_scale = new_fl / max(1e-4, old_fl)
             cmds.setAttr(f"{cam_shapes[0]}.focalLength", new_fl)
-            for p in active_pins:
-                rx, ry = targets[p.pin_id]
-                targets[p.pin_id] = (rx / f_scale, ry / f_scale)
+            for _f, tmap in state.targets_by_frame.items():
+                for pid, (rx, ry) in list(tmap.items()):
+                    tmap[pid] = (float(rx) / actual_scale, float(ry) / actual_scale)
             focal_note = f" | FL: {new_fl:.1f}mm"
     else:
         R_new, t_new, errs = solve_pose_from_pins(obj_pts, img_pts, K, R_init, t_init, dist_coeffs)

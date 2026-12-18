@@ -1,11 +1,19 @@
-### What's New in v1.0.0
+### What's New in v1.0.1 (Hotfix & FaceBuilder Upgrade)
+- **FaceBuilder-Grade Reshape Face (`4. FaceTrack`):** Upgraded to upright **`256×256` MediaPipe Face Landmarker V2 (`478` dense landmarks, Apache-2.0)** + **Exact Left-Right Symmetric 3DMM PCA** + **Dynamic Sliding Occluding Contour** (3/4 & profile cheek/jaw fitting) + scale-invariant **Symmetric Local Elastic Gaussian-RBF Deformation**.
+- **Anti-Drift & Fast-Motion Rigid Tracking (`1. Track`):** Speed-invariant RANSAC LK health gating + coherent-drift Keyframe Anchor protection.
+- **`Est. Focal` Collapse Safeguards:** Clamped to realistic `[18–200 mm]` VFX focal bounds, requires `6+` pins with improvement gating, disables single-frame Z-degenerate focal solving during Reshape, and rescales stored pin rays across all pinned frames (plus `[14–250 mm]` Zoom Tracking bounds).
+- **Zero-Flicker Viewport 2.0 Tracking & Smooth Refine Preview:** Suspended intermediate `currentTime` redraws during `Track Fwd / Track Back` and Phases 1–2 of `Refine Between Pin Keys`, with clean frame-by-frame live preview during Phase 3 SLERP blending.
+- **Clean Scene Lifecycle:** Full GeoTracker state & cache reset on `File -> New Scene`, plus automatic Pin Overlay restoration when reopening saved `.ma`/`.mb` scenes.
+
+### Previous v1.0.0 Highlights
 - **Multi-Keyframe Mask Interpolation (`Refine Mask Keys`) & Soft Edge `Feather (px)` (`2. Masks` → Mask Painter):**
   - **`Refine Mask Keys`:** Mark 2 or more **Mask Keyframes** (`Mark Key` / clickable `Mask Keys` pills / `Del Key`) across difficult occlusion transitions and run bidirectional **Forward + Backward Optical Flow + Signed Distance Field (SDF) + MobileSAM AI** interpolation to generate smooth, drift-free intermediate masks (including clean empty-keyframe transitions when an object exits or re-enters frame).
   - **`Feather (px)` (`0–30 px`):** Real-time soft Gaussian edge feathering previewed live on the canvas and baked cleanly into exported PNG mattes for Nuke / After Effects compositing while keeping internal tracking cores razor-sharp.
 - **Open-Source 3D Rigid Object & Camera Tracking Suite (`1. Track` → `Engine`):**
   - **4 Selectable Engines:** **`Hybrid Neural (XFeat ONNX + LK)`** (Keyframe Anchor anti-drift + EPnP fast-motion/blur recovery), **`Silhouette / Contour (SRT3D)`** (3D RGB Region Model + reference-calibrated contour tracking for textureless/glossy objects + Tab 2 `Invert Mask` synergy), **`Hybrid Full`**, and **`Optical Flow (Fast LK)`** — with timeline-safe raycasting so existing scene keyframes never interfere with multi-frame passes.
 - **Full `v1.0.0` Production Milestone:**
-  - 1-click Drag & Drop installer (`opencv-python`, `scipy`, `onnxruntime`, `flatbuffers` isolated in `vendor/` without touching Maya's NumPy), `Track Object` & `Track Camera`, Interactive VP2 Pinning & Bidirectional SLERP Refine, ICT-FaceKit 3DMM `Auto-Face` & `Auto-Reshape` (`Fit Expressions`) + BlendShape FaceTrack, `Smart Select (AI)` + 5-mode Auto-Roto (including Green/Blue Screen Chroma), `RedshiftStandardMaterial` UV Texture Builder, and `.abc` / `.fbx` / `.chan` / After Effects `.ma` export.
+  - **FaceBuilder-Grade Reshape Face (`4. FaceTrack`):** Upgraded to upright **`256×256` MediaPipe Face Landmarker V2 (`478` landmarks, Apache-2.0)** + **Exact Left-Right Symmetric 3DMM PCA** + **Dynamic Sliding Occluding Contour** (3/4 & profile cheek/jaw fitting) + **Symmetric Local Elastic Gaussian-RBF Deformation** + optional **`Est. Focal`** joint lens estimation + clean **`Lock Symmetry`** & **`Fit Expressions`** separation (plus rigid tracker speed-invariant LK health & coherent-drift anchor gating).
+  - 1-click Drag & Drop installer (`opencv-python`, `scipy`, `onnxruntime`, `flatbuffers` isolated in `vendor/` without touching Maya's NumPy), `Track Object` & `Track Camera`, Interactive VP2 Pinning & Bidirectional SLERP Refine, BlendShape FaceTrack, `Smart Select (AI)` + 5-mode Auto-Roto (including Green/Blue Screen Chroma), `RedshiftStandardMaterial` UV Texture Builder, and `.abc` / `.fbx` / `.chan` / After Effects `.ma` export.
 
 ### Previous v0.9.4 – v0.9.5 Highlights
 - **XFeat ONNX & SRT3D Rigid Tracking (`v0.9.5`):** Added Apache-2.0 XFeat ONNX neural matching, Keyframe Anchor Bank, and SRT3D-style silhouette tracking.

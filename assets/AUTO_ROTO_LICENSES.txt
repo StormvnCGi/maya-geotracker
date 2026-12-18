@@ -28,3 +28,9 @@ Auto-Roto Segmentation Models (Apache-2.0 License)
    ONNX export: https://github.com/DavideCatto/XFeat-ONNX (V1.0.0)
    License: Apache License 2.0
    SRT3D / M3T Algorithm Reference: KIT H2T (`https://gitlab.com/h2t/3d-object-tracking`, MIT License)
+
+6. MediaPipe Face Landmarker V2 (`assets/mediapipe_face_landmarker.onnx`)
+   Source: Google AI Edge / MediaPipe Face Landmarker V2 (`face_landmarks_detector`, 478 3D+2D landmarks, 256x256)
+   https://github.com/google-ai-edge/mediapipe
+   ONNX export: https://huggingface.co/naklitechie/face-landmarks-onnx
+   License: Apache License 2.0

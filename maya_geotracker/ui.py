@@ -63,9 +63,10 @@ FACE_DAMPING_OPTIONS = [
 ]
 
 RESHAPE_RIGIDITY_OPTIONS = [
-    ("Flexible (Max Pin Fit)", 1.8),
-    ("Balanced (Default)", 3.5),
-    ("Strict Anatomy", 6.5),
+    ("Flexible — Hug Pins (1.5)", 1.5),
+    ("Balanced — Recommended (3.5)", 3.5),
+    ("Strict Anatomy (7.0)", 7.0),
+    ("PCA Only — No Elastic (12.0)", 12.0),
 ]
 
 LENS_PRESETS = [
@@ -85,7 +86,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v1.0.0"
+    WINDOW_TITLE = "Maya GeoTracker v1.0.1"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -103,8 +104,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._connect_signals()
 
         self.state.add_listener(self._refresh_ui)
-        if not self.state.pins:
-            self.state.load_from_scene()
+        if not self.state.pins and self.state.load_from_scene():
+            self._ensure_pin_overlay()
         self._init_scene_fps()
         self._populate_cameras()
         self._sync_timeline_range()
@@ -259,7 +260,11 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.auto_solve_cb.setChecked(self.state.auto_solve)
         self.auto_key_cb = QtWidgets.QCheckBox("Auto-Key")
         self.auto_key_cb.setChecked(self.state.auto_keyframe)
-        self.est_focal_cb = QtWidgets.QCheckBox("Est. Focal (4+ pins)")
+        self.est_focal_cb = QtWidgets.QCheckBox("Est. Focal (6+ pins)")
+        self.est_focal_cb.setToolTip(
+            "Estimate camera focal length when unknown (requires 6+ well-spread pins, clamped 18-200mm). "
+            "Leave OFF once focal length is known."
+        )
         self.est_focal_cb.setChecked(self.state.estimate_focal)
         cb_row.addWidget(self.auto_solve_cb)
         cb_row.addWidget(self.auto_key_cb)
@@ -673,8 +678,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         rsl = QtWidgets.QVBoxLayout(rs_grp)
         rsl.setSpacing(5)
         rs_desc = QtWidgets.QLabel(
-            "Pin eyes, nose, lips, chin or jaw on 1 or multiple angles (e.g. front + side profile), "
-            "then Reshape to morph Head / Face Mask anatomy to match the actor cleanly."
+            "Pin eyes, nose, lips, chin or jaw on 1 or multiple angles (front + 3/4 / profile), "
+            "or use 1-click AI 478-landmark Auto-Reshape with Symmetric 3DMM PCA + Local Elastic Surface Fit."
         )
         rs_desc.setWordWrap(True)
         rs_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
@@ -689,13 +694,28 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         rs_opt_row.addWidget(self.reshape_status_lbl)
         rsl.addLayout(rs_opt_row)
 
-        self.fit_expr_reshape_cb = QtWidgets.QCheckBox("Fit Expressions (Open Mouth / Smile / Blink)")
-        self.fit_expr_reshape_cb.setChecked(getattr(self.state, "reshape_fit_expressions", True))
-        self.fit_expr_reshape_cb.setToolTip(
-            "Jointly fit static facial anatomy (30 PCA modes) AND facial expressions (jawOpen, smiles, blinks) "
-            "so Auto-Reshape & Pin Reshape match laughing, open-mouth, or squinting faces accurately."
+        rs_flags_row = QtWidgets.QHBoxLayout()
+        self.reshape_sym_cb = QtWidgets.QCheckBox("Lock Symmetry")
+        self.reshape_sym_cb.setChecked(getattr(self.state, "reshape_lock_symmetry", True))
+        self.reshape_sym_cb.setToolTip(
+            "Enforce exact left-right facial symmetry during 3DMM PCA and Local Elastic RBF deformation"
         )
-        rsl.addWidget(self.fit_expr_reshape_cb)
+        self.reshape_focal_cb = QtWidgets.QCheckBox("Est. Focal")
+        self.reshape_focal_cb.setChecked(getattr(self.state, "reshape_estimate_focal", False))
+        self.reshape_focal_cb.setToolTip(
+            "Jointly estimate camera focal length during Auto-Reshape and Pin Reshape (ideal for unknown lenses)"
+        )
+        self.fit_expr_reshape_cb = QtWidgets.QCheckBox("Fit Expressions")
+        self.fit_expr_reshape_cb.setChecked(getattr(self.state, "reshape_fit_expressions", False))
+        self.fit_expr_reshape_cb.setToolTip(
+            "Jointly solve facial expressions (jawOpen, smiles, blinks) alongside anatomy. "
+            "Keep OFF on neutral faces for cleanest bone proportions; turn ON for wide open-mouth or smiling frames."
+        )
+        rs_flags_row.addWidget(self.reshape_sym_cb)
+        rs_flags_row.addWidget(self.reshape_focal_cb)
+        rs_flags_row.addWidget(self.fit_expr_reshape_cb)
+        rs_flags_row.addStretch()
+        rsl.addLayout(rs_flags_row)
 
         rs_rig_row = QtWidgets.QHBoxLayout()
         rs_rig_row.addWidget(QtWidgets.QLabel("Rigidity:"))
@@ -711,7 +731,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.auto_reshape_cur_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
         self.auto_reshape_cur_btn.setMinimumHeight(28)
         self.auto_reshape_cur_btn.setToolTip(
-            "1-Click AI 68-landmark face detection & automatic 3DMM shape fitting on the current frame (no Pins needed)"
+            "1-Click AI 478-landmark (256x256) face detection & symmetric 3DMM + Elastic surface fitting on current frame"
         )
         self.auto_reshape_multi_btn = QtWidgets.QPushButton("Auto-Reshape (Multi-Frame)")
         self.auto_reshape_multi_btn.setStyleSheet("background-color: #1f7a6e; color: white; font-weight: bold;")
@@ -1030,6 +1050,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.auto_reshape_cur_btn.clicked.connect(self._on_auto_reshape_current)
         self.auto_reshape_multi_btn.clicked.connect(self._on_auto_reshape_multi)
         self.live_reshape_cb.toggled.connect(self._on_live_reshape_toggled)
+        self.reshape_sym_cb.toggled.connect(self._on_reshape_sym_toggled)
+        self.reshape_focal_cb.toggled.connect(self._on_reshape_focal_toggled)
         self.fit_expr_reshape_cb.toggled.connect(self._on_fit_expr_reshape_toggled)
         self.reshape_rigidity_combo.currentIndexChanged.connect(self._on_reshape_rigidity_changed)
         self.reshape_face_btn.clicked.connect(self._on_reshape_face)
@@ -1128,12 +1150,26 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.sync_gate_btn.setToolTip(msg)
             self.sync_gate_btn.setStyleSheet("")
 
+    def _ensure_pin_overlay(self):
+        """Ensure VP2 geoTrackerOverlay exists when reopening saved scenes with pins."""
+        if not self.state.pins:
+            return
+        try:
+            if not cmds.ls(type="geoTrackerOverlay"):
+                shape = cmds.createNode("geoTrackerOverlay", name="geoTrackerOverlayShape")
+                parent = cmds.listRelatives(shape, parent=True, fullPath=True)
+                if parent:
+                    cmds.rename(parent[0], "geoTrackerOverlay")
+        except Exception:
+            pass
+
     def _on_scene_opened(self):
-        if not self.state.load_from_scene():
-            self.state.pins.clear()
-            self.state.targets_by_frame.clear()
-            self.state.mesh_transform = ""
-            self.state.camera_transform = ""
+        if self.state.load_from_scene():
+            self._ensure_pin_overlay()
+        else:
+            self.state.reset_scene_state()
+            tracker.clear_analysis_cache()
+            tracker.clear_mesh_cache()
         self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self._populate_cameras()
         self._sync_timeline_range()
@@ -1260,6 +1296,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.blendshape_node = ""
         self.state.blendshape_targets = []
         self.state.identity_coeffs = []
+        self.state.local_reshape_handles = []
         self._on_display_changed()
         self.state.last_status = f"Created preset '{preset_name}' -> {mesh} in front of {cam}."
         self.state.notify()
@@ -1893,7 +1930,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             frames=[self.state.current_frame()],
             rigidity=rig,
             keyframe=self.state.auto_keyframe,
-            fit_expressions=getattr(self.state, "reshape_fit_expressions", True),
+            fit_expressions=getattr(self.state, "reshape_fit_expressions", False),
+            lock_symmetry=getattr(self.state, "reshape_lock_symmetry", True),
+            estimate_focal=getattr(self.state, "reshape_estimate_focal", False),
         )
         self._last_bs_ui_key = None
         self.state.last_status = msg
@@ -1929,7 +1968,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
                 frames=sample_frames,
                 rigidity=rig,
                 keyframe=self.state.auto_keyframe,
-                fit_expressions=getattr(self.state, "reshape_fit_expressions", True),
+                fit_expressions=getattr(self.state, "reshape_fit_expressions", False),
+                lock_symmetry=getattr(self.state, "reshape_lock_symmetry", True),
+                estimate_focal=getattr(self.state, "reshape_estimate_focal", False),
                 progress_cb=on_prog,
             )
         finally:
@@ -1943,6 +1984,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.live_reshape_face = bool(checked)
         self.state.save_to_scene()
         self.state.last_status = "Live Reshape on Pin Drag " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
+
+    def _on_reshape_sym_toggled(self, checked: bool):
+        self.state.reshape_lock_symmetry = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Lock Symmetry during Reshape " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
+
+    def _on_reshape_focal_toggled(self, checked: bool):
+        self.state.reshape_estimate_focal = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Estimate Focal during Reshape " + ("ENABLED." if checked else "disabled.")
         self.status_label.setText(self.state.last_status)
 
     def _on_fit_expr_reshape_toggled(self, checked: bool):
@@ -1962,7 +2015,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             multi_frame=True,
             rigidity=rig,
             keyframe=self.state.auto_keyframe,
-            fit_expressions=getattr(self.state, "reshape_fit_expressions", True),
+            fit_expressions=getattr(self.state, "reshape_fit_expressions", False),
+            lock_symmetry=getattr(self.state, "reshape_lock_symmetry", True),
+            estimate_focal=getattr(self.state, "reshape_estimate_focal", False),
         )
         self._last_bs_ui_key = None
         self.state.last_status = msg
@@ -2160,6 +2215,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         self.reshape_rigidity_combo.blockSignals(True)
         rig_idx = self.reshape_rigidity_combo.findData(float(self.state.reshape_rigidity))
+        if rig_idx < 0 and self.reshape_rigidity_combo.count() > 0:
+            rig_val = float(self.state.reshape_rigidity)
+            rig_idx = min(
+                range(self.reshape_rigidity_combo.count()),
+                key=lambda k: abs(float(self.reshape_rigidity_combo.itemData(k) or 3.5) - rig_val),
+            )
         if rig_idx >= 0:
             self.reshape_rigidity_combo.setCurrentIndex(rig_idx)
         self.reshape_rigidity_combo.blockSignals(False)
@@ -2170,15 +2231,29 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.reshape_face_btn.setEnabled(can_rs)
         self.reset_shape_btn.setEnabled(can_rs)
         self.live_reshape_cb.setEnabled(can_rs)
+        self.reshape_sym_cb.setEnabled(can_rs)
+        self.reshape_sym_cb.blockSignals(True)
+        self.reshape_sym_cb.setChecked(bool(getattr(self.state, "reshape_lock_symmetry", True)))
+        self.reshape_sym_cb.blockSignals(False)
+        self.reshape_focal_cb.setEnabled(can_rs)
+        self.reshape_focal_cb.blockSignals(True)
+        self.reshape_focal_cb.setChecked(bool(getattr(self.state, "reshape_estimate_focal", False)))
+        self.reshape_focal_cb.blockSignals(False)
         self.fit_expr_reshape_cb.setEnabled(can_rs)
         self.fit_expr_reshape_cb.blockSignals(True)
-        self.fit_expr_reshape_cb.setChecked(bool(getattr(self.state, "reshape_fit_expressions", True)))
+        self.fit_expr_reshape_cb.setChecked(bool(getattr(self.state, "reshape_fit_expressions", False)))
         self.fit_expr_reshape_cb.blockSignals(False)
+        has_local = bool(getattr(self.state, "local_reshape_handles", []))
+        sym_tag = " (Sym)" if getattr(self.state, "reshape_lock_symmetry", True) else ""
         if not can_rs:
             self.reshape_status_lbl.setText("N/A (Use VFX Head/Mask)")
+        elif self.state.identity_coeffs and has_local:
+            self.reshape_status_lbl.setText(f"PCA + Elastic{sym_tag}")
         elif self.state.identity_coeffs:
             b_norm = float(sum(v * v for v in self.state.identity_coeffs) ** 0.5)
-            self.reshape_status_lbl.setText(f"Reshaped (||b||={b_norm:.2f})")
+            self.reshape_status_lbl.setText(f"PCA{sym_tag} (||b||={b_norm:.2f})")
+        elif has_local:
+            self.reshape_status_lbl.setText(f"Elastic{sym_tag}")
         else:
             self.reshape_status_lbl.setText("Neutral")
 
@@ -2199,6 +2274,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mode_cam_rb.blockSignals(False)
 
         self.keyframe_btn.setText("Key Cam" if self.state.track_mode == "camera" else "Key Mesh")
+        self.est_focal_cb.blockSignals(True)
+        self.est_focal_cb.setChecked(bool(self.state.estimate_focal))
+        self.est_focal_cb.blockSignals(False)
         self.undo_btn.setEnabled(self.state.can_undo())
         self.redo_btn.setEnabled(self.state.can_redo())
 
