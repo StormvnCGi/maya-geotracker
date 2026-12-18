@@ -85,7 +85,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.9.5"
+    WINDOW_TITLE = "Maya GeoTracker v1.0.0"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())

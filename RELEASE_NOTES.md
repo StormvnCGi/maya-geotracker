@@ -1,10 +1,12 @@
-### What's New in v0.9.5
-- **Open-Source 3D Rigid Object Tracking Suite (`1. Track` Tab — `Engine` Selector):**
-  - **`Hybrid Neural (XFeat + LK — Anti-Drift)` (Default):** Integrates Apache-2.0 **XFeat ONNX** (`assets/xfeat.onnx`, ~20 ms/frame CPU via `onnxruntime`) with Bidirectional Lucas-Kanade Optical Flow, a **Keyframe Anchor Bank** (matches back against keyframe views within 42° to stop cumulative drift), and EPnP cold-start recovery for fast motion and motion blur (with automatic OpenCV AKAZE fallback if `onnxruntime` is absent).
-  - **`Silhouette / Contour (SRT3D — Textureless)`:** Implements KIT H2T **SRT3D-style** 3D RGB Foreground/Background Region Model + vectorized 1D contour normal search for **textureless, glossy, or featureless rigid objects** (cars, helmets, bottles, metallic props) — and automatically snaps to your Tab 2 **`Smart Select (AI)`** / Chroma foreground mask when **`Invert Mask`** is enabled.
-  - **`Hybrid Full (XFeat + Silhouette — All-Round)`:** Jointly optimizes 2D XFeat/LK features, Keyframe Anchors, and 1D silhouette contour residuals inside a unified Soft-L1 Levenberg-Marquardt 6-DoF solver.
-  - **`Optical Flow (Fast LK — Classic)`:** Preserves the classic fast Shi-Tomasi + Bidirectional LK engine and remains compatible with `Refine Between Pin Keys` (which now chains each selected engine forward & backward cleanly).
+### What's New in v1.0.0
+- **Multi-Keyframe Mask Interpolation (`Refine Mask Keys`) & Soft Edge `Feather (px)` (`2. Masks` → Mask Painter):**
+  - **`Refine Mask Keys`:** Mark 2 or more **Mask Keyframes** (`Mark Key` / clickable `Mask Keys` pills / `Del Key`) across difficult occlusion transitions and run bidirectional **Forward + Backward Optical Flow + Signed Distance Field (SDF) + MobileSAM AI** interpolation to generate smooth, drift-free intermediate masks (including clean empty-keyframe transitions when an object exits or re-enters frame).
+  - **`Feather (px)` (`0–30 px`):** Real-time soft Gaussian edge feathering previewed live on the canvas and baked cleanly into exported PNG mattes for Nuke / After Effects compositing while keeping internal tracking cores razor-sharp.
+- **Open-Source 3D Rigid Object & Camera Tracking Suite (`1. Track` → `Engine`):**
+  - **4 Selectable Engines:** **`Hybrid Neural (XFeat ONNX + LK)`** (Keyframe Anchor anti-drift + EPnP fast-motion/blur recovery), **`Silhouette / Contour (SRT3D)`** (3D RGB Region Model + reference-calibrated contour tracking for textureless/glossy objects + Tab 2 `Invert Mask` synergy), **`Hybrid Full`**, and **`Optical Flow (Fast LK)`** — with timeline-safe raycasting so existing scene keyframes never interfere with multi-frame passes.
+- **Full `v1.0.0` Production Milestone:**
+  - 1-click Drag & Drop installer (`opencv-python`, `scipy`, `onnxruntime`, `flatbuffers` isolated in `vendor/` without touching Maya's NumPy), `Track Object` & `Track Camera`, Interactive VP2 Pinning & Bidirectional SLERP Refine, ICT-FaceKit 3DMM `Auto-Face` & `Auto-Reshape` (`Fit Expressions`) + BlendShape FaceTrack, `Smart Select (AI)` + 5-mode Auto-Roto (including Green/Blue Screen Chroma), `RedshiftStandardMaterial` UV Texture Builder, and `.abc` / `.fbx` / `.chan` / After Effects `.ma` export.
 
-### Previous v0.9.4 Highlights
-- **Studio HiDPI Vector Icons & Smart Auto-Fit Canvas (`v0.9.4`):** Crisp 2x procedural vector icons (`icons.py`) and automatic `Auto-Fit` canvas in Mask Painter.
-- **SynthEyes-Style `Smart Select (AI)` (`MobileSAM ONNX`) & 5-Mode Auto-Roto:** Interactive `LMB (+)` / `RMB (-)` / `Box` segmentation (~30 ms/click), live frame-by-frame `Track Back` / `Track Fwd` / `Track All` with `Stop`-and-resume, built-in `Play / Pause (Space)`, and `<10 ms/frame` Green/Blue Chroma keying.
+### Previous v0.9.4 – v0.9.5 Highlights
+- **XFeat ONNX & SRT3D Rigid Tracking (`v0.9.5`):** Added Apache-2.0 XFeat ONNX neural matching, Keyframe Anchor Bank, and SRT3D-style silhouette tracking.
+- **Smart Select (AI) & Studio Icons (`v0.9.4`):** Added MobileSAM interactive `LMB (+)` / `RMB (-)` / `Box` masking, live frame-by-frame mask tracking, `Play / Pause (Space)`, 5-mode Auto-Roto, and 2x HiDPI procedural vector icons.

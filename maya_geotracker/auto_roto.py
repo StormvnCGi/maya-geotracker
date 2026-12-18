@@ -596,6 +596,7 @@ def run_auto_roto_range(
     end_frame: int,
     mask_dir: str,
     dilate_px: int = 6,
+    feather_px: int = 0,
     apply_to_state: bool = True,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_cb: Optional[Callable[[], bool]] = None,
@@ -632,13 +633,14 @@ def run_auto_roto_range(
             return False, saved, err_m
 
         out_p = mask_painter.get_mask_file_path(mask_dir, f_num, per_frame=True)
-        if mask_painter.save_painted_mask(mask_u8, out_p):
+        if mask_painter.save_painted_mask(mask_u8, out_p, feather_px=feather_px):
             saved += 1
             if not first_path:
                 first_path = out_p
 
         if frame_cb:
-            frame_cb(f_num, bgr, mask_u8)
+            disp_m = mask_painter.apply_mask_feather(mask_u8, feather_px=feather_px) if feather_px > 0 else mask_u8
+            frame_cb(f_num, bgr, disp_m)
         if progress_cb:
             progress_cb(idx + 1, total, f"Auto-Roto ({mode}) F{f_num} [{idx + 1}/{total}]")
 
@@ -885,6 +887,89 @@ def _track_points_fb_lk(
     return next_pts, next_lbls
 
 
+def _extract_raw_core_from_mask(mask_u8: Optional[np.ndarray], dilate_px: int = 0) -> np.ndarray:
+    """Keep tracking core un-dilated so `dilate_px` never compounds across frames."""
+    if mask_u8 is None or mask_u8.size == 0 or not np.any(mask_u8 > 127):
+        return np.zeros((1, 1), dtype=np.uint8) if (mask_u8 is None or mask_u8.size == 0) else np.zeros(mask_u8.shape[:2], dtype=np.uint8)
+    if dilate_px > 0:
+        r_er = min(int(dilate_px), 6)
+        k_er = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r_er * 2 + 1, r_er * 2 + 1))
+        eroded = cv2.erode(mask_u8, k_er)
+        orig_area = max(1, int(np.count_nonzero(mask_u8 > 127)))
+        if int(np.count_nonzero(eroded > 127)) >= int(0.40 * orig_area):
+            return np.where(eroded > 127, 255, 0).astype(np.uint8)
+    return np.where(mask_u8 > 127, 255, 0).astype(np.uint8)
+
+
+def _track_one_step(
+    prev_gray: np.ndarray,
+    gray: np.ndarray,
+    bgr: np.ndarray,
+    img_p: str,
+    cur_raw_mask: np.ndarray,
+    seed_raw_area: int,
+    sam_engine,
+    cur_pts: Sequence[Tuple[float, float]] = (),
+    cur_lbls: Sequence[int] = (),
+    refine_edge: bool = True,
+    step_idx: int = 0,
+) -> Tuple[np.ndarray, List[Tuple[float, float]], List[int]]:
+    """Warp `cur_raw_mask` by optical flow and refine via drift-guarded MobileSAM or GrabCut."""
+    from maya_geotracker import mask_painter
+
+    gh, gw = gray.shape[:2]
+    total_px = float(max(1, gh * gw))
+    warped = mask_painter.warp_mask_optical_flow(prev_gray, gray, cur_raw_mask)
+    warped_area = int(np.count_nonzero(warped > 127))
+    next_pts, next_lbls = _track_points_fb_lk(prev_gray, gray, cur_pts, cur_lbls) if cur_pts else ([], [])
+
+    next_raw = warped
+    if sam_engine is not None and warped_area > 0:
+        p_pts, p_lbls, p_box = _derive_sam_prompts_from_mask(warped, next_pts, next_lbls)
+        if p_box is not None:
+            sam_raw, best_iou = sam_engine.predict_best_tracked_mask(
+                bgr,
+                warped,
+                points_xy=p_pts,
+                point_labels=p_lbls,
+                box_xyxy=p_box,
+                cache_key=img_p,
+            )
+            if sam_raw is not None:
+                sam_area = int(np.count_nonzero(sam_raw > 127))
+                area_ok = (
+                    int(0.62 * warped_area) <= sam_area <= max(64, int(1.42 * warped_area))
+                    and sam_area <= max(int(2.2 * seed_raw_area), 256)
+                    and ((float(warped_area) / total_px >= 0.72) or (float(sam_area) / total_px < 0.85))
+                )
+                if best_iou >= 0.52 and area_ok:
+                    next_raw = sam_raw
+    elif refine_edge and (step_idx % 2 == 1) and warped_area > 0:
+        gc_raw = _refine_warped_mask_grabcut(bgr, warped)
+        gc_area = int(np.count_nonzero(gc_raw > 127))
+        if int(0.62 * warped_area) <= gc_area <= max(64, int(1.42 * warped_area)):
+            next_raw = gc_raw
+    return next_raw, next_pts, next_lbls
+
+
+def _blend_masks_sdf(mask_a_u8: np.ndarray, mask_b_u8: np.ndarray, w: float) -> np.ndarray:
+    """Smoothly morph two binary masks via Signed Distance Field interpolation."""
+    a_bin = (mask_a_u8 > 127).astype(np.uint8)
+    b_bin = (mask_b_u8 > 127).astype(np.uint8)
+    has_a = bool(np.any(a_bin))
+    has_b = bool(np.any(b_bin))
+    if not has_a and not has_b:
+        return np.zeros(mask_a_u8.shape[:2], dtype=np.uint8)
+    if not has_a:
+        return np.where(b_bin > 0, 255, 0).astype(np.uint8) if w >= 0.5 else np.zeros(mask_a_u8.shape[:2], dtype=np.uint8)
+    if not has_b:
+        return np.where(a_bin > 0, 255, 0).astype(np.uint8) if w < 0.5 else np.zeros(mask_b_u8.shape[:2], dtype=np.uint8)
+    sdf_a = cv2.distanceTransform(a_bin, cv2.DIST_L2, 5) - cv2.distanceTransform(1 - a_bin, cv2.DIST_L2, 5)
+    sdf_b = cv2.distanceTransform(b_bin, cv2.DIST_L2, 5) - cv2.distanceTransform(1 - b_bin, cv2.DIST_L2, 5)
+    blended = (1.0 - float(w)) * sdf_a + float(w) * sdf_b
+    return np.where(blended > 0.0, 255, 0).astype(np.uint8)
+
+
 def propagate_mask_range(
     seed_frame: int,
     seed_mask_u8: np.ndarray,
@@ -898,6 +983,7 @@ def propagate_mask_range(
     seed_points: Optional[Sequence[Tuple[float, float]]] = None,
     seed_labels: Optional[Sequence[int]] = None,
     dilate_px: int = 0,
+    feather_px: int = 0,
     use_sam: bool = True,
     direction: str = "both",
     frame_cb: Optional[
@@ -920,26 +1006,16 @@ def propagate_mask_range(
     f0, f1 = min(int(start_frame), int(end_frame)), max(int(start_frame), int(end_frame))
     sf = max(f0, min(int(seed_frame), f1))
 
-    # Keep tracking core un-dilated so dilate_px never compounds frame over frame
     if raw_seed_mask is not None and raw_seed_mask.shape == seed_mask_u8.shape and np.any(raw_seed_mask > 127):
         cur_raw_seed = np.where(raw_seed_mask > 127, 255, 0).astype(np.uint8)
-    elif dilate_px > 0:
-        r_er = min(int(dilate_px), 6)
-        k_er = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r_er * 2 + 1, r_er * 2 + 1))
-        eroded = cv2.erode(seed_mask_u8, k_er)
-        orig_area = max(1, int(np.count_nonzero(seed_mask_u8 > 127)))
-        if int(np.count_nonzero(eroded > 127)) >= int(0.40 * orig_area):
-            cur_raw_seed = eroded
-        else:
-            cur_raw_seed = np.where(seed_mask_u8 > 127, 255, 0).astype(np.uint8)
     else:
-        cur_raw_seed = np.where(seed_mask_u8 > 127, 255, 0).astype(np.uint8)
+        cur_raw_seed = _extract_raw_core_from_mask(seed_mask_u8, dilate_px=dilate_px)
 
     seed_raw_area = max(1, int(np.count_nonzero(cur_raw_seed > 127)))
 
     os.makedirs(mask_dir, exist_ok=True)
     seed_path = mask_painter.get_mask_file_path(mask_dir, sf, per_frame=True)
-    mask_painter.save_painted_mask(seed_mask_u8, seed_path)
+    mask_painter.save_painted_mask(seed_mask_u8, seed_path, feather_px=feather_px)
 
     seed_img_p = tracker.resolve_image_path_for_frame(img_plane, sf)
     seed_bgr = cv2.imread(seed_img_p, cv2.IMREAD_COLOR) if seed_img_p else None
@@ -989,43 +1065,24 @@ def propagate_mask_range(
             if bgr is None:
                 continue
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            gh, gw = gray.shape[:2]
-            total_px = float(max(1, gh * gw))
 
-            warped = mask_painter.warp_mask_optical_flow(prev_gray, gray, cur_raw_mask)
-            warped_area = int(np.count_nonzero(warped > 127))
-            next_pts, next_lbls = _track_points_fb_lk(prev_gray, gray, cur_pts, cur_lbls)
-
-            next_raw = warped
-            if sam_engine is not None and warped_area > 0:
-                p_pts, p_lbls, p_box = _derive_sam_prompts_from_mask(warped, next_pts, next_lbls)
-                if p_box is not None:
-                    sam_raw, best_iou = sam_engine.predict_best_tracked_mask(
-                        bgr,
-                        warped,
-                        points_xy=p_pts,
-                        point_labels=p_lbls,
-                        box_xyxy=p_box,
-                        cache_key=img_p,
-                    )
-                    if sam_raw is not None:
-                        sam_area = int(np.count_nonzero(sam_raw > 127))
-                        area_ok = (
-                            int(0.62 * warped_area) <= sam_area <= max(64, int(1.42 * warped_area))
-                            and sam_area <= max(int(2.2 * seed_raw_area), 256)
-                            and ((float(warped_area) / total_px >= 0.72) or (float(sam_area) / total_px < 0.85))
-                        )
-                        if best_iou >= 0.52 and area_ok:
-                            next_raw = sam_raw
-            elif refine_edge and (step_idx % 2 == 1) and warped_area > 0:
-                gc_raw = _refine_warped_mask_grabcut(bgr, warped)
-                gc_area = int(np.count_nonzero(gc_raw > 127))
-                if int(0.62 * warped_area) <= gc_area <= max(64, int(1.42 * warped_area)):
-                    next_raw = gc_raw
+            next_raw, next_pts, next_lbls = _track_one_step(
+                prev_gray,
+                gray,
+                bgr,
+                img_p,
+                cur_raw_mask,
+                seed_raw_area,
+                sam_engine,
+                cur_pts=cur_pts,
+                cur_lbls=cur_lbls,
+                refine_edge=refine_edge,
+                step_idx=step_idx,
+            )
 
             out_mask = _dilate_only(next_raw, dilate_px=dilate_px) if (dilate_px > 0 and np.any(next_raw > 127)) else next_raw
             out_p = mask_painter.get_mask_file_path(mask_dir, f_num, per_frame=True)
-            if mask_painter.save_painted_mask(out_mask, out_p):
+            if mask_painter.save_painted_mask(out_mask, out_p, feather_px=feather_px):
                 saved += 1
                 if (direction == "backward" and f_num == f0) or f_num == f0 or not first_path:
                     first_path = out_p
@@ -1037,7 +1094,8 @@ def propagate_mask_range(
             done += 1
 
             if frame_cb:
-                frame_cb(f_num, bgr, out_mask, cur_pts, cur_lbls)
+                disp_m = mask_painter.apply_mask_feather(out_mask, feather_px=feather_px) if feather_px > 0 else out_mask
+                frame_cb(f_num, bgr, disp_m, cur_pts, cur_lbls)
             if progress_cb:
                 progress_cb(done, total, f"Auto-Track Mask ({mode_tag}) F{f_num} [{done}/{total}]")
 
@@ -1045,4 +1103,232 @@ def propagate_mask_range(
     msg = f"Tracked Mask ({mode_tag}) across {saved} frame(s) ({dir_lbl})."
     if apply_to_state:
         _finalize_mask_sequence_to_state(first_path or seed_path, msg)
+    return True, saved, msg
+
+
+def refine_mask_between_keyframes(
+    key_frames: Sequence[int],
+    mask_dir: str,
+    dilate_px: int = 0,
+    feather_px: int = 0,
+    use_sam: bool = True,
+    apply_to_state: bool = True,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_cb: Optional[Callable[[], bool]] = None,
+    frame_cb: Optional[
+        Callable[[int, np.ndarray, np.ndarray, List[Tuple[float, float]], List[int]], None]
+    ] = None,
+) -> Tuple[bool, int, str]:
+    """Bidirectionally track & SDF-blend masks between consecutive Mask Keyframes."""
+    from maya_geotracker import mask_painter
+
+    sorted_keys = sorted({int(f) for f in key_frames})
+    if len(sorted_keys) < 2:
+        return False, 0, "Mark at least 2 Mask Keyframes (e.g. F1 and F60) to Refine Mask Keys."
+
+    state = state_mod.GeoTrackerState.instance()
+    cam = state.camera_transform
+    img_plane = tracker.get_camera_image_plane(cam) if cam else None
+    if not img_plane:
+        return False, 0, "No Image Plane found on active camera."
+
+    os.makedirs(mask_dir, exist_ok=True)
+    sam_engine = _get_sam_engine() if use_sam else None
+    mode_tag = "MobileSAM AI + SDF" if sam_engine is not None else "Optical Flow + SDF"
+
+    # Load plate images & keyframe masks
+    raw_keys: dict = {}
+    orig_keys: dict = {}
+    plate_cache: dict = {}
+    ref_shape: Optional[Tuple[int, int]] = None
+
+    for kf in sorted_keys:
+        img_p = tracker.resolve_image_path_for_frame(img_plane, kf)
+        if img_p and os.path.isfile(img_p):
+            bgr = cv2.imread(img_p, cv2.IMREAD_COLOR)
+            if bgr is not None:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                plate_cache[kf] = (img_p, bgr, gray)
+                if ref_shape is None:
+                    ref_shape = gray.shape[:2]
+
+        k_path = mask_painter.get_mask_file_path(mask_dir, kf, per_frame=True)
+        m_u8 = None
+        if os.path.isfile(k_path) and ref_shape is not None:
+            m_u8 = tracker.load_2d_occlusion_mask(k_path, kf, ref_shape[1], ref_shape[0], invert=False, strict_sequence=True)
+        elif os.path.isfile(k_path):
+            raw_m = cv2.imread(k_path, cv2.IMREAD_GRAYSCALE)
+            if raw_m is not None:
+                m_u8 = np.where(raw_m > 127, 255, 0).astype(np.uint8)
+                ref_shape = m_u8.shape[:2]
+        if m_u8 is None and ref_shape is not None:
+            m_u8 = np.zeros(ref_shape, dtype=np.uint8)
+        if m_u8 is not None:
+            orig_keys[kf] = m_u8
+            raw_keys[kf] = _extract_raw_core_from_mask(m_u8, dilate_px=dilate_px)
+            mask_painter.save_painted_mask(m_u8, k_path, feather_px=feather_px)
+
+    if ref_shape is None or len(raw_keys) < 2:
+        return False, 0, "Could not load footage or keyframe masks for Refine Mask Keys."
+
+    # Precompute progress count across all segments
+    total_ops = 0
+    for i in range(len(sorted_keys) - 1):
+        fa, fb = sorted_keys[i], sorted_keys[i + 1]
+        span = fb - fa
+        if span <= 1:
+            continue
+        ha = bool(np.any(raw_keys.get(fa, 0) > 127))
+        hb = bool(np.any(raw_keys.get(fb, 0) > 127))
+        if ha and hb:
+            total_ops += (span - 1) * 3  # fwd + bwd + blend
+        elif ha or hb:
+            total_ops += (span - 1)
+        else:
+            total_ops += (span - 1)
+    total_ops = max(1, total_ops)
+    done_ops = 0
+    saved = len(sorted_keys)
+    first_path = mask_painter.get_mask_file_path(mask_dir, sorted_keys[0], per_frame=True)
+
+    def _get_plate(f_num: int):
+        if f_num in plate_cache:
+            return plate_cache[f_num]
+        img_p = tracker.resolve_image_path_for_frame(img_plane, f_num)
+        if not img_p or not os.path.isfile(img_p):
+            return None
+        bgr = cv2.imread(img_p, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        plate_cache[f_num] = (img_p, bgr, gray)
+        return plate_cache[f_num]
+
+    for seg_i in range(len(sorted_keys) - 1):
+        fa, fb = sorted_keys[seg_i], sorted_keys[seg_i + 1]
+        span = fb - fa
+        if span <= 1:
+            continue
+        if cancel_cb and cancel_cb():
+            break
+
+        ka_raw = raw_keys[fa]
+        kb_raw = raw_keys[fb]
+        has_a = bool(np.any(ka_raw > 127))
+        has_b = bool(np.any(kb_raw > 127))
+
+        if not has_a and not has_b:
+            empty_m = np.zeros(ref_shape, dtype=np.uint8)
+            for f in range(fa + 1, fb):
+                if cancel_cb and cancel_cb():
+                    break
+                out_p = mask_painter.get_mask_file_path(mask_dir, f, per_frame=True)
+                if mask_painter.save_painted_mask(empty_m, out_p, feather_px=feather_px):
+                    saved += 1
+                pl = _get_plate(f)
+                if frame_cb and pl is not None:
+                    frame_cb(f, pl[1], empty_m, [], [])
+                done_ops += 1
+                if progress_cb:
+                    progress_cb(done_ops, total_ops, f"[Refine Mask] F{f} (empty segment)")
+            continue
+
+        # Forward pass fa -> fb - 1
+        fwd_raw: dict = {}
+        if has_a:
+            pl_a = _get_plate(fa)
+            if pl_a is not None:
+                prev_gray = pl_a[2]
+                cur_m = ka_raw.copy()
+                seed_area = max(1, int(np.count_nonzero(ka_raw > 127)))
+                for idx_s, f in enumerate(range(fa + 1, fb)):
+                    if cancel_cb and cancel_cb():
+                        break
+                    pl = _get_plate(f)
+                    if pl is None:
+                        fwd_raw[f] = cur_m.copy()
+                        continue
+                    nxt_m, _, _ = _track_one_step(
+                        prev_gray, pl[2], pl[1], pl[0], cur_m, seed_area, sam_engine, refine_edge=True, step_idx=idx_s
+                    )
+                    fwd_raw[f] = nxt_m
+                    cur_m = nxt_m
+                    prev_gray = pl[2]
+                    done_ops += 1
+                    if progress_cb:
+                        progress_cb(done_ops, total_ops, f"[Refine Mask Fwd] F{f} [{done_ops}/{total_ops}]")
+
+        # Backward pass fb -> fa + 1
+        bwd_raw: dict = {}
+        if has_b:
+            pl_b = _get_plate(fb)
+            if pl_b is not None:
+                prev_gray = pl_b[2]
+                cur_m = kb_raw.copy()
+                seed_area = max(1, int(np.count_nonzero(kb_raw > 127)))
+                for idx_s, f in enumerate(range(fb - 1, fa, -1)):
+                    if cancel_cb and cancel_cb():
+                        break
+                    pl = _get_plate(f)
+                    if pl is None:
+                        bwd_raw[f] = cur_m.copy()
+                        continue
+                    nxt_m, _, _ = _track_one_step(
+                        prev_gray, pl[2], pl[1], pl[0], cur_m, seed_area, sam_engine, refine_edge=True, step_idx=idx_s
+                    )
+                    bwd_raw[f] = nxt_m
+                    cur_m = nxt_m
+                    prev_gray = pl[2]
+                    done_ops += 1
+                    if progress_cb:
+                        progress_cb(done_ops, total_ops, f"[Refine Mask Bwd] F{f} [{done_ops}/{total_ops}]")
+
+        # Blend & polish intermediate frames
+        for f in range(fa + 1, fb):
+            if cancel_cb and cancel_cb():
+                break
+            if has_a and has_b:
+                t = float(f - fa) / float(span)
+                w = t * t * (3.0 - 2.0 * t)
+                ma = fwd_raw.get(f, ka_raw)
+                mb = bwd_raw.get(f, kb_raw)
+                fused = _blend_masks_sdf(ma, mb, w)
+
+                if sam_engine is not None and np.any(fused > 127):
+                    inter = int(np.count_nonzero((ma > 127) & (mb > 127)))
+                    union = max(1, int(np.count_nonzero((ma > 127) | (mb > 127))))
+                    if float(inter) / float(union) < 0.85:
+                        pl = _get_plate(f)
+                        if pl is not None:
+                            p_pts, p_lbls, p_box = _derive_sam_prompts_from_mask(fused, [], [])
+                            if p_box is not None:
+                                sam_m, iou_f = sam_engine.predict_best_tracked_mask(
+                                    pl[1], fused, points_xy=p_pts, point_labels=p_lbls, box_xyxy=p_box, cache_key=pl[0]
+                                )
+                                if sam_m is not None and iou_f >= 0.65:
+                                    f_area = max(1, int(np.count_nonzero(fused > 127)))
+                                    s_area = int(np.count_nonzero(sam_m > 127))
+                                    if int(0.65 * f_area) <= s_area <= max(64, int(1.38 * f_area)):
+                                        fused = sam_m
+                done_ops += 1
+            elif has_a:
+                fused = fwd_raw.get(f, ka_raw)
+            else:
+                fused = bwd_raw.get(f, kb_raw)
+
+            out_mask = _dilate_only(fused, dilate_px=dilate_px) if (dilate_px > 0 and np.any(fused > 127)) else fused
+            out_p = mask_painter.get_mask_file_path(mask_dir, f, per_frame=True)
+            if mask_painter.save_painted_mask(out_mask, out_p, feather_px=feather_px):
+                saved += 1
+
+            pl = _get_plate(f)
+            if frame_cb and pl is not None:
+                disp_m = mask_painter.apply_mask_feather(out_mask, feather_px=feather_px) if feather_px > 0 else out_mask
+                frame_cb(f, pl[1], disp_m, [], [])
+            if progress_cb:
+                progress_cb(done_ops, total_ops, f"[Refine Mask] Blended F{f} [{done_ops}/{total_ops}]")
+
+    msg = f"Refined {len(sorted_keys) - 1} segment(s) ({mode_tag}) across Mask Keys {sorted_keys}."
+    if apply_to_state:
+        _finalize_mask_sequence_to_state(first_path, msg)
     return True, saved, msg

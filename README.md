@@ -2,8 +2,6 @@
 
 A model-based 3D rigid object, face, and camera tracker for **Autodesk Maya 2022 – 2026** (`PySide2` / `PySide6` + Viewport 2.0 + OpenCV + SciPy + ONNX Runtime), inspired by KeenTools GeoTracker. Runs 100% locally inside Maya with zero external apps or CUDA required.
 
-<img width="2246" height="1326" alt="Maya GeoTracker Overview" src="https://github.com/user-attachments/assets/4956968d-07d0-4aa5-9f12-defe20746d03" />
-
 ---
 
 ## Demos
@@ -13,6 +11,8 @@ A model-based 3D rigid object, face, and camera tracker for **Autodesk Maya 2022
 [![Maya GeoTracker Demo](https://img.youtube.com/vi/eXpCySAJITo/maxresdefault.jpg)](https://youtu.be/eXpCySAJITo)
 
 https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
+
+https://github.com/user-attachments/assets/9c501306-c5e1-4a98-b095-c56efb312dc2
 
 ---
 
@@ -36,8 +36,8 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 
 ![Maya GeoTracker Smart Select AI & Interactive Auto-Roto](docs/smart_select_roto_v094.jpg)
 
-- **`Smart Select (AI)` (MobileSAM ONNX)**: Left-click **`+`** to include any object, right-click **`-`** to exclude unwanted regions, or drag a **Box** — segments crisp edges in ~30 ms/click (with `Auto-Fit` canvas, real-time `Expand (px)`, `+ Add Object` multi-target baking, Brush/Eraser, and `Ctrl+Z`).
-- **Live Visual Mask Tracking & Playback**: Preview tracked masks and `+`/`-` pins live frame-by-frame during **`Track Back` / `Track Fwd` / `Track All`**, hit **`Stop`** anytime to refine and resume, or scrub and loop playback (`Space`) right inside Mask Painter.
+- **`Smart Select (AI)` (MobileSAM ONNX)**: Left-click **`+`** to include any object, right-click **`-`** to exclude unwanted regions, or drag a **Box** — segments crisp edges in ~30 ms/click (with `Auto-Fit` canvas, real-time `Expand (px)`, soft **`Feather (px)`** matte export, `+ Add Object` multi-target baking, Brush/Eraser, and `Ctrl+Z`).
+- **Live Visual Mask Tracking, `Refine Mask Keys` & Playback**: Preview tracked masks and `+`/`-` pins live frame-by-frame during **`Track Back` / `Track Fwd` / `Track All`**, hit **`Stop`** anytime to refine and resume, mark 2+ keyframes with **`Mark Key`** and run bidirectional **`Refine Mask Keys`** (Forward/Backward Optical Flow + SDF + AI blend), or scrub and loop playback (`Space`) right inside Mask Painter.
 - **5-Mode Batch Auto-Roto**: 1-click **`Hands / Skin (Fast)`**, **`AI Person (PP-HumanSeg)`**, **`AI Foreground Object (U2-Net)`**, **`Green Screen (Chroma)`**, and **`Blue Screen (Chroma)`** (<10 ms/frame, auto-absorbs tracking markers).
 - **Surface Masks, 3D Blockers & Axis Locks**: Exclude moving mesh faces (`Exclude Selected Faces`), load external B&W/Alpha mask sequences (with **`Invert Mask`** to isolate a target object for `Silhouette` tracking), add **3D Occlusion Blocker** meshes, and lock individual `TX/TY/TZ/RX/RY/RZ` axes.
 

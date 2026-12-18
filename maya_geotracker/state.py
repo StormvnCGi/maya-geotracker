@@ -53,6 +53,8 @@ class GeoTrackerState:
         self.mask_2d_path: str = ""
         self.mask_2d_invert: bool = False
         self.mask_2d_sequence_mode: bool = False
+        self.mask_2d_feather_px: int = 0
+        self.mask_2d_keyframes: List[int] = []
         self.occlusion_meshes: List[str] = []
         self.locked_axes: Dict[str, bool] = {a: False for a in AXIS_NAMES}
 
@@ -393,6 +395,8 @@ class GeoTrackerState:
             "mask_2d_path": self.mask_2d_path,
             "mask_2d_invert": bool(self.mask_2d_invert),
             "mask_2d_sequence_mode": bool(self.mask_2d_sequence_mode),
+            "mask_2d_feather_px": int(self.mask_2d_feather_px),
+            "mask_2d_keyframes": [int(f) for f in sorted(set(self.mask_2d_keyframes))],
             "occlusion_meshes": list(self.occlusion_meshes),
             "locked_axes": {a: bool(self.locked_axes.get(a, False)) for a in AXIS_NAMES},
             "lens_k1": float(self.lens_k1),
@@ -447,6 +451,8 @@ class GeoTrackerState:
         self.mask_2d_path = str(payload.get("mask_2d_path", "") or "")
         self.mask_2d_invert = bool(payload.get("mask_2d_invert", False))
         self.mask_2d_sequence_mode = bool(payload.get("mask_2d_sequence_mode", False))
+        self.mask_2d_feather_px = max(0, min(30, int(payload.get("mask_2d_feather_px", 0) or 0)))
+        self.mask_2d_keyframes = sorted({int(f) for f in payload.get("mask_2d_keyframes", [])})
         self.occlusion_meshes = [
             m for m in payload.get("occlusion_meshes", []) if m and cmds.objExists(m)
         ]
@@ -499,6 +505,7 @@ class GeoTrackerState:
             self.pins
             or self.excluded_faces
             or self.mask_2d_path
+            or self.mask_2d_keyframes
             or self.occlusion_meshes
             or self.blendshape_node
             or self.identity_coeffs

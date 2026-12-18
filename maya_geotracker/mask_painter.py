@@ -53,14 +53,28 @@ def get_mask_file_path(mask_dir: str, frame: int, per_frame: bool) -> str:
     return os.path.join(mask_dir, "geoTrack_mask_static.png")
 
 
-def save_painted_mask(mask_u8: np.ndarray, out_path: str) -> bool:
-    """Write an 8-bit PNG occlusion mask (255 = occluded/ignored, 0 = valid)."""
+def apply_mask_feather(mask_u8: np.ndarray, feather_px: int = 0) -> np.ndarray:
+    """Apply smooth Gaussian edge feathering to a binary mask for soft Nuke/AE alpha mattes."""
+    if mask_u8 is None or mask_u8.size == 0:
+        return mask_u8
+    core = np.where(mask_u8 > 127, 255, 0).astype(np.uint8)
+    r = max(0, min(30, int(feather_px)))
+    if r <= 0 or not np.any(core):
+        return core
+    k = r * 2 + 1
+    sigma = max(0.5, float(r) * 0.45)
+    return cv2.GaussianBlur(core, (k, k), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE)
+
+
+def save_painted_mask(mask_u8: np.ndarray, out_path: str, feather_px: int = 0) -> bool:
+    """Write an 8-bit PNG occlusion mask (255 = occluded/ignored, 0 = valid, optionally feathered)."""
     if mask_u8 is None or mask_u8.size == 0:
         return False
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    clean = np.where(mask_u8 > 127, 255, 0).astype(np.uint8)
+    r = max(0, min(30, int(feather_px)))
+    clean = apply_mask_feather(mask_u8, feather_px=r) if r > 0 else np.where(mask_u8 > 127, 255, 0).astype(np.uint8)
     return bool(cv2.imwrite(out_path, clean))
 
 
@@ -195,6 +209,7 @@ class MaskPaintCanvas(QtWidgets.QWidget):
         self.brush_radius: int = 28
         self.eraser_mode: bool = False
         self.overlay_opacity: float = 0.50
+        self.feather_px: int = 0
 
         # SynthEyes-style interactive point (+ FG / - BG) and box prompts in image pixel coords
         self.prompt_points: List[Tuple[float, float]] = []
@@ -349,13 +364,16 @@ class MaskPaintCanvas(QtWidgets.QWidget):
             self._cached_qimg = None
             return
         comp = self.base_rgb.copy()
-        masked = self.mask_u8 > 127
-        if np.any(masked):
+        disp_mask = apply_mask_feather(self.mask_u8, self.feather_px) if int(self.feather_px) > 0 else self.mask_u8
+        ys, xs = np.nonzero(disp_mask > 2)
+        if len(xs) > 0:
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
             a = float(np.clip(self.overlay_opacity, 0.05, 0.95))
-            # Tint occluded areas vivid red-orange so painted/selected regions pop immediately
+            alpha = (disp_mask[y0:y1, x0:x1].astype(np.float32) * (a / 255.0))[:, :, None]
             tint = np.array([255.0, 48.0, 48.0], dtype=np.float32)
-            comp_m = comp[masked].astype(np.float32) * (1.0 - a) + tint * a
-            comp[masked] = np.clip(comp_m, 0, 255).astype(np.uint8)
+            roi = comp[y0:y1, x0:x1].astype(np.float32) * (1.0 - alpha) + tint * alpha
+            comp[y0:y1, x0:x1] = np.clip(roi, 0, 255).astype(np.uint8)
 
         h, w = comp.shape[:2]
         qimg = QtGui.QImage(comp.data, w, h, w * 3, QtGui.QImage.Format_RGB888)
@@ -566,8 +584,8 @@ class MaskPainterDialog(QtWidgets.QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Maya GeoTracker — Interactive 2D Mask Painter & Smart Select (AI)")
-        self.resize(1100, 760)
+        self.setWindowTitle("Maya GeoTracker v1.0.0 — Interactive 2D Mask Painter & Smart Select (AI)")
+        self.resize(1120, 780)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
 
         self.state = state_mod.GeoTrackerState.instance()
@@ -586,8 +604,10 @@ class MaskPainterDialog(QtWidgets.QDialog):
         self._play_timer.timeout.connect(self._on_play_tick)
 
         self._build_ui()
+        self.canvas.feather_px = int(getattr(self.state, "mask_2d_feather_px", 0) or 0)
         self._connect_signals()
         self._sync_timeline_bounds()
+        self._refresh_mask_keys_bar()
         self._set_tool_mode("smart")
         self._load_frame(self.state.current_frame(), fit_view=True)
 
@@ -642,9 +662,18 @@ class MaskPainterDialog(QtWidgets.QDialog):
         self.expand_spin.setRange(0, 30)
         self.expand_spin.setValue(4)
         self.expand_spin.setSuffix("px")
-        self.expand_spin.setFixedWidth(62)
+        self.expand_spin.setFixedWidth(58)
         self.expand_spin.setToolTip("Grow Smart Select & Auto-Track AI mask edges outward by N pixels")
         top_row.addWidget(self.expand_spin)
+
+        top_row.addWidget(QtWidgets.QLabel("Feather:"))
+        self.feather_spin = QtWidgets.QSpinBox()
+        self.feather_spin.setRange(0, 30)
+        self.feather_spin.setValue(int(getattr(self.state, "mask_2d_feather_px", 0) or 0))
+        self.feather_spin.setSuffix("px")
+        self.feather_spin.setFixedWidth(58)
+        self.feather_spin.setToolTip("Soft Gaussian edge feathering (px) for exported Nuke/AE alpha mattes")
+        top_row.addWidget(self.feather_spin)
 
         top_row.addWidget(QtWidgets.QLabel("Opacity:"))
         self.opacity_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
@@ -761,6 +790,41 @@ class MaskPainterDialog(QtWidgets.QDialog):
         self.roto_progress.setMaximumHeight(12)
         root.addWidget(self.roto_progress)
 
+        # Row 3b: Mask Keyframes Bar & Refine Mask Keys
+        keys_row = QtWidgets.QHBoxLayout()
+        keys_row.setSpacing(5)
+        keys_row.addWidget(QtWidgets.QLabel("Mask Keys:"))
+        self.mark_key_btn = QtWidgets.QPushButton("Mark Key")
+        self.mark_key_btn.setIcon(icons.get_icon("pin"))
+        self.mark_key_btn.setToolTip("Save current frame mask and mark it as a Mask Keyframe")
+        self.del_key_btn = QtWidgets.QPushButton("Del Key")
+        self.del_key_btn.setToolTip("Remove current frame from Mask Keyframes")
+
+        self.mask_keys_scroll = QtWidgets.QScrollArea()
+        self.mask_keys_scroll.setWidgetResizable(True)
+        self.mask_keys_scroll.setFixedHeight(28)
+        self.mask_keys_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.mask_keys_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.mask_keys_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.mask_keys_container = QtWidgets.QWidget()
+        self.mask_keys_layout = QtWidgets.QHBoxLayout(self.mask_keys_container)
+        self.mask_keys_layout.setContentsMargins(0, 0, 0, 0)
+        self.mask_keys_layout.setSpacing(4)
+        self.mask_keys_scroll.setWidget(self.mask_keys_container)
+
+        self.refine_mask_keys_btn = QtWidgets.QPushButton("Refine Mask Keys")
+        self.refine_mask_keys_btn.setIcon(icons.get_icon("refine"))
+        self.refine_mask_keys_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
+        self.refine_mask_keys_btn.setToolTip(
+            "Bidirectional Forward+Backward SDF + MobileSAM AI interpolation between all consecutive Mask Keyframes"
+        )
+
+        keys_row.addWidget(self.mark_key_btn)
+        keys_row.addWidget(self.del_key_btn)
+        keys_row.addWidget(self.mask_keys_scroll, 1)
+        keys_row.addWidget(self.refine_mask_keys_btn)
+        root.addLayout(keys_row)
+
         # Canvas
         self.canvas = MaskPaintCanvas(self)
         root.addWidget(self.canvas, 1)
@@ -836,6 +900,7 @@ class MaskPainterDialog(QtWidgets.QDialog):
 
         self.brush_slider.valueChanged.connect(self._on_brush_changed)
         self.expand_spin.valueChanged.connect(self._on_expand_changed)
+        self.feather_spin.valueChanged.connect(self._on_feather_changed)
         self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
         self.show_wire_cb.toggled.connect(self._on_toggle_wire)
         self.fit_btn.clicked.connect(self.canvas.reset_auto_fit)
@@ -865,6 +930,9 @@ class MaskPainterDialog(QtWidgets.QDialog):
         self.track_fwd_btn.clicked.connect(lambda: self._on_track_mask("forward"))
         self.track_mask_all_btn.clicked.connect(lambda: self._on_track_mask("both"))
         self.roto_stop_btn.clicked.connect(self._on_roto_stop)
+        self.mark_key_btn.clicked.connect(self._on_mark_mask_key)
+        self.del_key_btn.clicked.connect(self._on_del_mask_key)
+        self.refine_mask_keys_btn.clicked.connect(self._on_refine_mask_keys)
 
         self.canvas.maskChanged.connect(self._mark_dirty)
         self.canvas.smartPromptChanged.connect(self._on_smart_prompt_changed)
@@ -931,6 +999,66 @@ class MaskPainterDialog(QtWidgets.QDialog):
     def _on_expand_changed(self, _val: int) -> None:
         if self.canvas.tool_mode == "smart" and (self.canvas.prompt_points or self.canvas.prompt_box is not None):
             self._run_smart_select()
+
+    def _on_feather_changed(self, val: int) -> None:
+        fpx = max(0, min(30, int(val)))
+        self.canvas.feather_px = fpx
+        self.state.mask_2d_feather_px = fpx
+        self.state.save_to_scene()
+        self.canvas._rebuild_composite()
+        self.canvas.update()
+        self._dirty = True
+        self.info_lbl.setText(
+            f"Edge Feather set to {fpx}px (applied on Save/Track/Auto-Roto/Refine; tracking remains sharp)."
+        )
+
+    def _refresh_mask_keys_bar(self) -> None:
+        while self.mask_keys_layout.count():
+            child = self.mask_keys_layout.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        keys = sorted({int(f) for f in getattr(self.state, "mask_2d_keyframes", [])})
+        cur_f = int(self.frame_spin.value()) if hasattr(self, "frame_spin") else self.state.current_frame()
+        if keys:
+            for kf in keys:
+                btn = QtWidgets.QPushButton(f"F{kf}")
+                btn.setFixedHeight(22)
+                btn.setMinimumWidth(36)
+                btn.setFocusPolicy(QtCore.Qt.NoFocus)
+                if kf == cur_f:
+                    btn.setStyleSheet("background-color: #d4a017; color: #111111; font-weight: bold; padding: 0 6px;")
+                else:
+                    btn.setStyleSheet("background-color: #2e6b3e; color: white; padding: 0 6px;")
+                btn.clicked.connect(lambda _=False, f_num=kf: self._switch_to_frame(f_num))
+                self.mask_keys_layout.addWidget(btn)
+            self.mask_keys_layout.addStretch()
+        else:
+            lbl = QtWidgets.QLabel("None (click 'Mark Key' on 2+ frames to enable Refine Mask Keys)")
+            lbl.setStyleSheet("color: #888888; font-size: 11px;")
+            self.mask_keys_layout.addWidget(lbl)
+            self.mask_keys_layout.addStretch()
+
+    def _on_mark_mask_key(self) -> None:
+        self._stop_playback()
+        cur_f = int(self.frame_spin.value())
+        if self.canvas.mask_u8 is not None:
+            self.mode_seq_rb.setChecked(True)
+            self._save_current_mask(apply_to_state=True)
+        keys = set(getattr(self.state, "mask_2d_keyframes", []))
+        keys.add(cur_f)
+        self.state.mask_2d_keyframes = sorted(keys)
+        self.state.save_to_scene()
+        self._refresh_mask_keys_bar()
+        self.info_lbl.setText(f"Marked F{cur_f} as Mask Keyframe ({len(keys)} total).")
+
+    def _on_del_mask_key(self) -> None:
+        self._stop_playback()
+        cur_f = int(self.frame_spin.value())
+        keys = [int(f) for f in getattr(self.state, "mask_2d_keyframes", []) if int(f) != cur_f]
+        self.state.mask_2d_keyframes = keys
+        self.state.save_to_scene()
+        self._refresh_mask_keys_bar()
+        self.info_lbl.setText(f"Removed F{cur_f} from Mask Keyframes ({len(keys)} remaining).")
 
     def _on_opacity_changed(self, val: int) -> None:
         self.canvas.overlay_opacity = float(val) / 100.0
@@ -1061,8 +1189,9 @@ class MaskPainterDialog(QtWidgets.QDialog):
             return None
         cur_f = int(self.frame_spin.value())
         per_frame = self.mode_seq_rb.isChecked()
+        feather_px = int(self.feather_spin.value())
         out_path = self._current_target_mask_path(cur_f)
-        if not save_painted_mask(self.canvas.mask_u8, out_path):
+        if not save_painted_mask(self.canvas.mask_u8, out_path, feather_px=feather_px):
             return None
         self._dirty = False
 
@@ -1136,6 +1265,7 @@ class MaskPainterDialog(QtWidgets.QDialog):
         self.canvas.set_frame_data(rgb, mask_u8, wire_edges=wire_edges, fit_view=fit_view, clear_prompts=True)
         self._dirty = False
         self._update_mask_badge()
+        self._refresh_mask_keys_bar()
 
     def _get_timeline_range(self) -> Tuple[int, int]:
         try:
@@ -1342,6 +1472,9 @@ class MaskPainterDialog(QtWidgets.QDialog):
             self.track_back_btn,
             self.track_fwd_btn,
             self.track_mask_all_btn,
+            self.mark_key_btn,
+            self.del_key_btn,
+            self.refine_mask_keys_btn,
             self.play_btn,
             self.timeline_slider,
         )
@@ -1404,12 +1537,14 @@ class MaskPainterDialog(QtWidgets.QDialog):
         f0, f1 = self._get_timeline_range()
         mode = str(self.roto_mode_combo.currentData() or "hands")
         mask_dir = os.path.dirname(self._current_target_mask_path(f0)) or self._mask_dir
+        feather_px = int(self.feather_spin.value())
         self._run_roto_batch(
             lambda prog, cancel, on_frame: auto_roto.run_auto_roto_range(
                 mode,
                 f0,
                 f1,
                 mask_dir,
+                feather_px=feather_px,
                 apply_to_state=True,
                 progress_cb=prog,
                 cancel_cb=cancel,
@@ -1428,6 +1563,7 @@ class MaskPainterDialog(QtWidgets.QDialog):
         seed_pts = list(self.canvas.prompt_points)
         seed_lbls = list(self.canvas.prompt_labels)
         dilate_px = int(self.expand_spin.value())
+        feather_px = int(self.feather_spin.value())
         raw_seed = (
             self._last_raw_smart_mask.copy()
             if (self._last_raw_smart_mask is not None and self._last_raw_smart_mask.shape == seed_mask.shape)
@@ -1447,10 +1583,37 @@ class MaskPainterDialog(QtWidgets.QDialog):
                 seed_points=seed_pts,
                 seed_labels=seed_lbls,
                 dilate_px=dilate_px,
+                feather_px=feather_px,
                 use_sam=True,
                 direction=direction,
                 frame_cb=on_frame,
                 raw_seed_mask=raw_seed,
+            )
+        )
+
+    def _on_refine_mask_keys(self) -> None:
+        self._stop_playback()
+        if self._dirty and self.autosave_cb.isChecked():
+            self.mode_seq_rb.setChecked(True)
+            self._save_current_mask(apply_to_state=True)
+        keys = sorted({int(f) for f in getattr(self.state, "mask_2d_keyframes", [])})
+        if len(keys) < 2:
+            self.info_lbl.setText("Mark at least 2 Mask Keyframes ('Mark Key' on F1 & another frame) first.")
+            return
+        mask_dir = os.path.dirname(self._current_target_mask_path(keys[0])) or self._mask_dir
+        dilate_px = int(self.expand_spin.value())
+        feather_px = int(self.feather_spin.value())
+        self._run_roto_batch(
+            lambda prog, cancel, on_frame: auto_roto.refine_mask_between_keyframes(
+                keys,
+                mask_dir,
+                dilate_px=dilate_px,
+                feather_px=feather_px,
+                use_sam=True,
+                apply_to_state=True,
+                progress_cb=prog,
+                cancel_cb=cancel,
+                frame_cb=on_frame,
             )
         )
 
