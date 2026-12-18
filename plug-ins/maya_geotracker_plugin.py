@@ -444,7 +444,7 @@ class GeoTrackerPinContextCmd(omui2.MPxContextCommand):
 # ---------------------------------------------------------------------------
 
 def initializePlugin(plugin_obj):
-    plugin = om2.MFnPlugin(plugin_obj, "MayaGeoTracker", "0.9.4", "Any")
+    plugin = om2.MFnPlugin(plugin_obj, "MayaGeoTracker", "0.9.5", "Any")
 
     plugin.registerNode(
         OVERLAY_NODE_NAME,

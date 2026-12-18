@@ -21,3 +21,10 @@ Auto-Roto Segmentation Models (Apache-2.0 License)
    Source: Microsoft Corporation
    https://github.com/microsoft/onnxruntime
    License: MIT License
+
+5. XFeat (`assets/xfeat.onnx`) & SRT3D-Style Region Tracking
+   XFeat Source: Verlab (Accelerated Features for Lightweight Image Matching)
+   https://github.com/verlab/accelerated_features
+   ONNX export: https://github.com/DavideCatto/XFeat-ONNX (V1.0.0)
+   License: Apache License 2.0
+   SRT3D / M3T Algorithm Reference: KIT H2T (`https://gitlab.com/h2t/3d-object-tracking`, MIT License)

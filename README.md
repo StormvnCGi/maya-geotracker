@@ -10,6 +10,16 @@ https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
 
 ---
 
+## Open-Source 3D Rigid Object Tracking Suite (`v0.9.5`)
+
+Track **textured, fast-moving, AND textureless/glossy rigid 3D objects** directly inside Maya with 4 selectable engines under **`1. Track` → `Engine`** (running 100% locally via `onnxruntime` CPU + OpenCV + SciPy — zero external processes or CUDA required):
+- **`Hybrid Neural (XFeat + LK — Anti-Drift)`:** Uses Apache-2.0 **XFeat ONNX** (`assets/xfeat.onnx`) + Bidirectional LK + a **Keyframe Anchor Bank** (matches back to keyframes within 42° to eliminate cumulative drift) + EPnP recovery for motion blur & rapid swings.
+- **`Silhouette / Contour (SRT3D — Textureless)`:** KIT H2T **SRT3D-style** 3D RGB Region Model + 1D contour normal optimization for shiny/featureless objects (vehicles, helmets, bottles, props) — and snaps cleanly to your Tab 2 **`Smart Select (AI)`** foreground mask when **`Invert Mask`** is enabled.
+- **`Hybrid Full (XFeat + Silhouette — All-Round)`:** Jointly optimizes XFeat/LK features, Keyframe Anchors, and Silhouette contour edges in one Soft-L1 6-DoF solver.
+- **`Optical Flow (Fast LK — Classic)`:** Lightweight corner-based LK tracker.
+
+---
+
 ## Interactive Smart Select (AI) & Visual Auto-Roto Mask (`v0.9.4`)
 
 ![Maya GeoTracker Smart Select AI & Interactive Auto-Roto](docs/smart_select_roto_v094.jpg)
@@ -41,7 +51,7 @@ Isolate foreground actors, hands, phones, props, or studio green/blue screens **
 - **Analyze Shot (Fast Pyramid Cache) & Optics (`v0.6`)**: Pre-build 4-level Optical Flow pyramids in memory for rapid `Track` & `Refine`, track **Zoom shots (Variable Focal Length)** per frame, and calibrate/compensate **Radial Lens Distortion (`k1`, `k2`)** for wide-angle lenses.
 - **Surface Mask, 2D Roto Mask & 3D Occlusion Blockers**: Exclude blinking eyes/talking mouth faces directly on the mesh (`Exclude Selected Faces`), load a 2D B&W mask image/sequence (with `Invert`), or add 3D blocker meshes (hands, mics, glasses) to reject occluded features automatically.
 - **KeenTools-Style Utilities**: 1-click **Center Geo**, **Lock Axis** (`TX/TY/TZ/RX/RY/RZ`), **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y`) for pins & pose, and quick **Del Key** to remove a Pin Keyframe.
-- **Feature-Guided Optical Flow & Zero-Drift Refine**: CLAHE + Shi-Tomasi 3D raycast tracking, 4-level Bidirectional LK flow, `solvePnPRansac` + Robust Soft-L1 LM, Bidirectional SLERP Refine between Pin Keyframes, and Savitzky-Golay curve smoothing.
+- **Feature-Guided Optical Flow & Open-Source 3D Rigid Tracking (`v0.9.5`)**: Selectable **Engine** (`Hybrid Neural XFeat+LK`, `Hybrid Full`, `Silhouette SRT3D`, `Optical Flow LK`) with Keyframe Anchor anti-drift, EPnP fast-motion recovery, SRT3D region contour tracking for textureless meshes, Bidirectional SLERP Refine between Pin Keyframes, and Savitzky-Golay curve smoothing.
 
 ---
 

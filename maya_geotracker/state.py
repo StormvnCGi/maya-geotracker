@@ -11,6 +11,7 @@ import maya.api.OpenMayaAnim as oma2
 OVERLAY_NODE_TYPE = "geoTrackerOverlay"
 PERSIST_ATTR_NAME = "geoTrackerSessionJson"
 AXIS_NAMES = ("tx", "ty", "tz", "rx", "ry", "rz")
+TRACK_ENGINES = ("hybrid_xfeat", "hybrid_full", "silhouette", "lk")
 
 
 @dataclass
@@ -73,6 +74,9 @@ class GeoTrackerState:
         self.live_reshape_face: bool = False
         self.reshape_rigidity: float = 3.5
         self.reshape_fit_expressions: bool = True
+
+        # v0.9.5: Open-Source 3D Rigid Object Tracking Suite (XFeat ONNX + SRT3D Silhouette)
+        self.track_engine: str = "hybrid_xfeat"
 
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
@@ -375,7 +379,7 @@ class GeoTrackerState:
 
     def to_dict(self) -> dict:
         return {
-            "version": 5,
+            "version": 6,
             "mesh_transform": self.mesh_transform,
             "camera_transform": self.camera_transform,
             "track_mode": self.track_mode,
@@ -403,6 +407,7 @@ class GeoTrackerState:
             "live_reshape_face": bool(self.live_reshape_face),
             "reshape_rigidity": float(self.reshape_rigidity),
             "reshape_fit_expressions": bool(self.reshape_fit_expressions),
+            "track_engine": str(self.track_engine),
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -463,6 +468,8 @@ class GeoTrackerState:
         self.reshape_rigidity = rig if rig > 0.0 else 3.5
         fit_expr = payload.get("reshape_fit_expressions", True)
         self.reshape_fit_expressions = True if fit_expr is None else bool(fit_expr)
+        eng = str(payload.get("track_engine", "hybrid_xfeat") or "hybrid_xfeat")
+        self.track_engine = eng if eng in TRACK_ENGINES else "hybrid_xfeat"
 
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)

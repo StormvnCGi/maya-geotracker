@@ -1,14 +1,10 @@
-### What's New in v0.9.4
-- **Studio HiDPI Vector Icons & Smart Auto-Fit Canvas (`v0.9.4`)**:
-  - Crisp 2x HiDPI procedural vector icons across the main GeoTracker window (tabs, track controls, solver buttons) and Mask Painter toolbar/playback transport (`maya_geotracker/icons.py`).
-  - **Automatic Canvas Fit (`Auto-Fit`)** in Mask Painter: footage fits cleanly edge-to-edge automatically on open, window resize, and footage resolution changes; manual wheel zoom / MMB pan is preserved, and pressing **`F`**, **MMB double-click**, or clicking **`Fit`** re-enables Auto-Fit anytime.
-- **SynthEyes-Style `Smart Select (AI)` Interactive Masking (`MobileSAM ONNX`)**:
-  - Click **`LMB (+)`** to select any object (hand, phone, cup, mic, person) or **`RMB (-)`** to exclude unwanted areas — AI segments crisp edges immediately (~30 ms after first frame encode) with zero manual button clicks needed.
-  - Drag a **cyan Box (`LMB Drag`)** around any object for instant AI isolation, tweak **`Expand (px)`** in real time, bake multiple objects with **`+ Add Object`**, or undo/redo prompts cleanly (`Ctrl+Z` / `Reset Pts`).
-  - Uses bundled Apache-2.0 **MobileSAM** (`mobile_sam_image_encoder.onnx` + `sam_mask_decoder_multi.onnx`) via `onnxruntime` (auto-installed into `vendor/` by `drag_drop_install.py`), with automatic OpenCV GrabCut fallback when `onnxruntime` is absent.
-- **Built-in Playback & Timeline Scrubber inside Mask Painter**:
-  - Added **`Play / Pause` (`Space`)**, **Timeline Scrubber Slider**, first/last/step controls, **`Loop`** toggle, scene-FPS sync, and live **`MASKED` / `EMPTY`** badge so you can preview full roto sequences smoothly right inside the window.
-- **AI-Guided `<< Track Back` / `Track Fwd >>` / `Track All` & Live Preview (`v0.9.4`)**:
-  - Watch the mask and tracked `+`/`-` pins update **live on the canvas frame-by-frame** while tracking; press **`Stop`** anytime to halt right on that frame, refine `+`/`-` or paint/erase, and resume **`Track Fwd >>`** or **`<< Track Back`**.
-  - Added anti-overflow stability guards (best-of-4 MobileSAM IoU selection against optical-flow warp, exterior negative ring anchors, forward-backward LK point filtering, and un-dilated inter-frame tracking so `Expand` never snowballs across frames).
-  - Still includes 1-click **`Hands / Skin (Fast)`**, **`AI Person (PP-HumanSeg)`**, **`AI Foreground Object (U2-Net)`**, and ultra-fast **`Green / Blue Screen (Chroma)`** (auto-absorbs background `+` markers in <10 ms/frame) batch Auto-Roto modes (`Auto-Roto Frame` / `Auto-Roto All`) with live canvas preview.
+### What's New in v0.9.5
+- **Open-Source 3D Rigid Object Tracking Suite (`1. Track` Tab — `Engine` Selector):**
+  - **`Hybrid Neural (XFeat + LK — Anti-Drift)` (Default):** Integrates Apache-2.0 **XFeat ONNX** (`assets/xfeat.onnx`, ~20 ms/frame CPU via `onnxruntime`) with Bidirectional Lucas-Kanade Optical Flow, a **Keyframe Anchor Bank** (matches back against keyframe views within 42° to stop cumulative drift), and EPnP cold-start recovery for fast motion and motion blur (with automatic OpenCV AKAZE fallback if `onnxruntime` is absent).
+  - **`Silhouette / Contour (SRT3D — Textureless)`:** Implements KIT H2T **SRT3D-style** 3D RGB Foreground/Background Region Model + vectorized 1D contour normal search for **textureless, glossy, or featureless rigid objects** (cars, helmets, bottles, metallic props) — and automatically snaps to your Tab 2 **`Smart Select (AI)`** / Chroma foreground mask when **`Invert Mask`** is enabled.
+  - **`Hybrid Full (XFeat + Silhouette — All-Round)`:** Jointly optimizes 2D XFeat/LK features, Keyframe Anchors, and 1D silhouette contour residuals inside a unified Soft-L1 Levenberg-Marquardt 6-DoF solver.
+  - **`Optical Flow (Fast LK — Classic)`:** Preserves the classic fast Shi-Tomasi + Bidirectional LK engine and remains compatible with `Refine Between Pin Keys` (which now chains each selected engine forward & backward cleanly).
+
+### Previous v0.9.4 Highlights
+- **Studio HiDPI Vector Icons & Smart Auto-Fit Canvas (`v0.9.4`):** Crisp 2x procedural vector icons (`icons.py`) and automatic `Auto-Fit` canvas in Mask Painter.
+- **SynthEyes-Style `Smart Select (AI)` (`MobileSAM ONNX`) & 5-Mode Auto-Roto:** Interactive `LMB (+)` / `RMB (-)` / `Box` segmentation (~30 ms/click), live frame-by-frame `Track Back` / `Track Fwd` / `Track All` with `Stop`-and-resume, built-in `Play / Pause (Space)`, and `<10 ms/frame` Green/Blue Chroma keying.

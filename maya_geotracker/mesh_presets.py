@@ -25,6 +25,7 @@ PPHUMANSEG_ONNX = os.path.join(ASSETS_DIR, "human_segmentation_pphumanseg_2023ma
 U2NETP_ONNX = os.path.join(ASSETS_DIR, "u2netp.onnx")
 MOBILESAM_ENCODER_ONNX = os.path.join(ASSETS_DIR, "mobile_sam_image_encoder.onnx")
 MOBILESAM_DECODER_ONNX = os.path.join(ASSETS_DIR, "sam_mask_decoder_multi.onnx")
+XFEAT_ONNX = os.path.join(ASSETS_DIR, "xfeat.onnx")
 
 PRESET_ID_ATTR = "geoTrackPresetId"
 SOURCE_VERT_MAP_ATTR = "geoTrackSourceVertMap"

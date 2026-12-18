@@ -64,6 +64,11 @@ def _get_cached_mesh_topology(
 def clear_analysis_cache() -> None:
     """Free all pre-analyzed CLAHE frames from memory."""
     _ANALYSIS_CACHE.clear()
+    try:
+        from maya_geotracker import rigid_tracker
+        rigid_tracker.clear_rigid_caches()
+    except Exception:
+        pass
 
 
 def get_analysis_cache_count() -> int:
@@ -324,6 +329,8 @@ def _build_mesh_mask(
     img_h: int,
     erode_px: int = 8,
     excluded_faces: Optional[List[int]] = None,
+    force_full_res: bool = False,
+    override_pose: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> np.ndarray:
     """Rasterize projected front-facing mesh silhouette into a binary uint8 mask (fast for heavy >20k meshes)."""
     mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
@@ -334,7 +341,10 @@ def _build_mesh_mask(
         return np.zeros((img_h, img_w), dtype=np.uint8)
 
     scale = camera_utils.get_mesh_scale(mesh_transform)
-    R_cv, t_cv = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
+    if override_pose is not None:
+        R_cv, t_cv = override_pose[0], override_pose[1].reshape(3, 1)
+    else:
+        R_cv, t_cv = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
     # C-speed bulk vertex extraction from MPointArray
     pts_np = np.asarray(pts, dtype=np.float64)[:, :3] * scale
@@ -365,7 +375,8 @@ def _build_mesh_mask(
     if int(np.sum(front_mask)) >= max(1, int(0.15 * len(tri_idx))):
         tri_idx = tri_idx[front_mask]
 
-    # Rasterize at half-res for large plates (much faster on >20k poly meshes)
+    # Rasterize at half-res for large plates (much faster on >20k poly meshes) unless full-res requested
+    m_scale = 1.0 if (force_full_res or max(img_w, img_h) < 1000) else 0.5
     m_scale = 0.5 if max(img_w, img_h) >= 1000 else 1.0
     mw = max(1, int(round(img_w * m_scale)))
     mh = max(1, int(round(img_h * m_scale)))
@@ -451,6 +462,156 @@ def _prepare_3d_blockers(occlusion_meshes: List[str], mesh_transform: str, M_cam
     return blockers
 
 
+def raycast_2d_points_to_mesh(
+    pts_2d: np.ndarray,
+    mesh_transform: str,
+    camera_transform: str,
+    K_img: np.ndarray,
+    excluded_faces: Optional[List[int]] = None,
+    occlusion_meshes: Optional[List[str]] = None,
+    dist_coeffs: Optional[np.ndarray] = None,
+    min_ndotv: float = 0.22,
+    return_normals: bool = False,
+    override_pose: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+):
+    """Raycast 2D image coordinates onto `mesh_transform` and return 3D scaled object points + valid indices."""
+    pts_arr = np.asarray(pts_2d, dtype=np.float64).reshape(-1, 2)
+    if len(pts_arr) == 0:
+        empty_obj = np.empty((0, 3), dtype=np.float64)
+        empty_img = np.empty((0, 2), dtype=np.float64)
+        empty_idx = np.empty((0,), dtype=np.int32)
+        if return_normals:
+            return empty_obj, empty_img, empty_idx, np.empty((0, 3), dtype=np.float64)
+        return empty_obj, empty_img, empty_idx
+
+    mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
+    fn_mesh = om2.MFnMesh(mesh_dag)
+    mesh_accel = fn_mesh.autoUniformGridParams()
+    scale = camera_utils.get_mesh_scale(mesh_transform)
+    excluded_set = set(excluded_faces) if excluded_faces else set()
+
+    M_cam_world = camera_utils.get_world_matrix_col(camera_transform)
+    if override_pose is not None:
+        T_cv = np.eye(4, dtype=np.float64)
+        T_cv[:3, :3] = override_pose[0]
+        T_cv[:3, 3] = override_pose[1].reshape(3)
+        scale_mat = np.diag([scale[0], scale[1], scale[2], 1.0])
+        M_mesh_world = M_cam_world @ camera_utils.MAYA_TO_CV_CAM @ T_cv @ scale_mat
+        M_mesh_inv = np.linalg.inv(M_mesh_world)
+    else:
+        M_mesh_world = camera_utils.mmatrix_to_col_np(mesh_dag.inclusiveMatrix())
+        M_mesh_inv = camera_utils.mmatrix_to_col_np(mesh_dag.inclusiveMatrixInverse())
+    M_cam_to_local = M_mesh_inv @ M_cam_world
+
+    cam_origin_world = M_cam_world[:3, 3]
+    cam_origin_local = M_cam_to_local[:3, 3]
+    local_origin_fp = om2.MFloatPoint(
+        float(cam_origin_local[0]), float(cam_origin_local[1]), float(cam_origin_local[2])
+    )
+
+    blockers = _prepare_3d_blockers(occlusion_meshes or [], mesh_transform, M_cam_world)
+
+    rays_xy = camera_utils.undistort_pixels_to_rays(pts_arr, K_img, dist_coeffs)
+    rays_maya_cam = np.column_stack([rays_xy[:, 0], -rays_xy[:, 1], np.full(len(rays_xy), -1.0)])
+    rays_local = (M_cam_to_local[:3, :3] @ rays_maya_cam.T).T
+    norms = np.linalg.norm(rays_local, axis=1, keepdims=True)
+    valid_ray = norms[:, 0] > 1e-8
+    rays_local = np.divide(rays_local, np.where(norms > 1e-8, norms, 1.0))
+
+    obj_pts: List[List[float]] = []
+    img_pts: List[List[float]] = []
+    valid_indices: List[int] = []
+    obj_normals: List[List[float]] = []
+
+    for i in range(len(pts_arr)):
+        if not valid_ray[i]:
+            continue
+        u, v = float(pts_arr[i, 0]), float(pts_arr[i, 1])
+        rl = rays_local[i]
+        local_dir_fv = om2.MFloatVector(float(rl[0]), float(rl[1]), float(rl[2]))
+
+        hit = fn_mesh.closestIntersection(
+            local_origin_fp, local_dir_fv, om2.MSpace.kObject, 1e6, False,
+            accelParams=mesh_accel,
+        )
+        if hit is None:
+            continue
+        hit_pt, hit_param, hit_face, *_ = hit
+        if hit_face < 0 or hit_param <= 0.0:
+            continue
+        if excluded_set and hit_face in excluded_set:
+            continue
+
+        if blockers:
+            hit_world = (M_mesh_world @ np.array([hit_pt.x, hit_pt.y, hit_pt.z, 1.0]))[:3]
+            target_world_dist = float(np.linalg.norm(hit_world - cam_origin_world))
+            occluded_3d = False
+            ray_mc = rays_maya_cam[i]
+            for fn_b, b_accel, M_cam_to_b, M_b_world, b_orig_fp in blockers:
+                b_dir = M_cam_to_b[:3, :3] @ ray_mc
+                b_norm = float(np.linalg.norm(b_dir))
+                if b_norm < 1e-8:
+                    continue
+                b_dir /= b_norm
+                b_hit = fn_b.closestIntersection(
+                    b_orig_fp,
+                    om2.MFloatVector(float(b_dir[0]), float(b_dir[1]), float(b_dir[2])),
+                    om2.MSpace.kObject,
+                    1e6,
+                    False,
+                    accelParams=b_accel,
+                )
+                if b_hit is not None:
+                    bh_pt, bh_param, bh_face, *_ = b_hit
+                    if bh_face >= 0 and bh_param > 0.0:
+                        bh_world = (M_b_world @ np.array([bh_pt.x, bh_pt.y, bh_pt.z, 1.0]))[:3]
+                        if float(np.linalg.norm(bh_world - cam_origin_world)) < target_world_dist - 1e-3:
+                            occluded_3d = True
+                            break
+            if occluded_3d:
+                continue
+
+        n_vec = [0.0, 0.0, 1.0]
+        try:
+            face_n = fn_mesh.getPolygonNormal(hit_face, om2.MSpace.kObject)
+            face_n.normalize()
+            if min_ndotv > -0.99:
+                ndotv = -(
+                    face_n.x * local_dir_fv.x
+                    + face_n.y * local_dir_fv.y
+                    + face_n.z * local_dir_fv.z
+                )
+                if ndotv < min_ndotv:
+                    continue
+            if return_normals:
+                nx = float(face_n.x) / max(1e-6, float(scale[0]))
+                ny = float(face_n.y) / max(1e-6, float(scale[1]))
+                nz = float(face_n.z) / max(1e-6, float(scale[2]))
+                nn = (nx * nx + ny * ny + nz * nz) ** 0.5
+                if nn > 1e-8:
+                    n_vec = [nx / nn, ny / nn, nz / nn]
+        except Exception:
+            pass
+
+        obj_pts.append([
+            float(hit_pt.x * scale[0]),
+            float(hit_pt.y * scale[1]),
+            float(hit_pt.z * scale[2]),
+        ])
+        img_pts.append([u, v])
+        valid_indices.append(i)
+        if return_normals:
+            obj_normals.append(n_vec)
+
+    out_obj = np.array(obj_pts, dtype=np.float64) if obj_pts else np.empty((0, 3), dtype=np.float64)
+    out_img = np.array(img_pts, dtype=np.float64) if img_pts else np.empty((0, 2), dtype=np.float64)
+    out_idx = np.array(valid_indices, dtype=np.int32)
+    if return_normals:
+        out_nrm = np.array(obj_normals, dtype=np.float64) if obj_normals else np.empty((0, 3), dtype=np.float64)
+        return out_obj, out_img, out_idx, out_nrm
+    return out_obj, out_img, out_idx
+
+
 def sample_feature_mesh_points(
     mesh_transform: str,
     camera_transform: str,
@@ -461,12 +622,13 @@ def sample_feature_mesh_points(
     occ_mask_2d: Optional[np.ndarray] = None,
     occlusion_meshes: Optional[List[str]] = None,
     dist_coeffs: Optional[np.ndarray] = None,
+    override_pose: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Detect high-contrast visual corners inside the unmasked mesh silhouette and raycast onto 3D mesh."""
     img_h, img_w = gray_img.shape[:2]
     mask = _build_mesh_mask(
         mesh_transform, camera_transform, K_img, img_w, img_h,
-        erode_px=8, excluded_faces=excluded_faces,
+        erode_px=8, excluded_faces=excluded_faces, override_pose=override_pose,
     )
 
     # 2D Occlusion Mask: zero out masked/occluded pixels before corner detection
@@ -483,122 +645,36 @@ def sample_feature_mesh_points(
         useHarrisDetector=False,
     )
 
-    obj_pts: List[List[float]] = []
-    img_pts: List[List[float]] = []
     excluded_set = set(excluded_faces) if excluded_faces else set()
+    obj_pts = np.empty((0, 3), dtype=np.float64)
+    img_pts = np.empty((0, 2), dtype=np.float64)
 
     if corners is not None and len(corners) > 0:
         criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 25, 0.01)
         corners = cv2.cornerSubPix(gray_img, corners, (5, 5), (-1, -1), criteria)
-
-        mesh_dag = camera_utils.get_mesh_shape_dag(mesh_transform)
-        fn_mesh = om2.MFnMesh(mesh_dag)
-        mesh_accel = fn_mesh.autoUniformGridParams()
-        scale = camera_utils.get_mesh_scale(mesh_transform)
-
-        M_cam_world = camera_utils.get_world_matrix_col(camera_transform)
-        M_mesh_world = camera_utils.mmatrix_to_col_np(mesh_dag.inclusiveMatrix())
-        M_mesh_inv = camera_utils.mmatrix_to_col_np(mesh_dag.inclusiveMatrixInverse())
-        M_cam_to_local = M_mesh_inv @ M_cam_world
-
-        cam_origin_world = M_cam_world[:3, 3]
-        cam_origin_local = M_cam_to_local[:3, 3]
-        local_origin_fp = om2.MFloatPoint(
-            float(cam_origin_local[0]), float(cam_origin_local[1]), float(cam_origin_local[2])
+        obj_pts, img_pts, _valid = raycast_2d_points_to_mesh(
+            corners.reshape(-1, 2),
+            mesh_transform,
+            camera_transform,
+            K_img,
+            excluded_faces=excluded_faces,
+            occlusion_meshes=occlusion_meshes,
+            dist_coeffs=dist_coeffs,
+            min_ndotv=0.22,
+            return_normals=False,
+            override_pose=override_pose,
         )
-
-        blockers = _prepare_3d_blockers(occlusion_meshes or [], mesh_transform, M_cam_world)
-
-        pts_2d = corners.reshape(-1, 2).astype(np.float64)
-        rays_xy = camera_utils.undistort_pixels_to_rays(pts_2d, K_img, dist_coeffs)
-        rays_maya_cam = np.column_stack([rays_xy[:, 0], -rays_xy[:, 1], np.full(len(rays_xy), -1.0)])
-        rays_local = (M_cam_to_local[:3, :3] @ rays_maya_cam.T).T
-        norms = np.linalg.norm(rays_local, axis=1, keepdims=True)
-        valid_ray = norms[:, 0] > 1e-8
-        rays_local = np.divide(rays_local, np.where(norms > 1e-8, norms, 1.0))
-
-        for i in range(len(pts_2d)):
-            if not valid_ray[i]:
-                continue
-            u, v = float(pts_2d[i, 0]), float(pts_2d[i, 1])
-            rl = rays_local[i]
-            local_dir_fv = om2.MFloatVector(float(rl[0]), float(rl[1]), float(rl[2]))
-
-            hit = fn_mesh.closestIntersection(
-                local_origin_fp, local_dir_fv, om2.MSpace.kObject, 1e6, False,
-                accelParams=mesh_accel,
-            )
-            if hit is None:
-                continue
-            hit_pt, hit_param, hit_face, *_ = hit
-            if hit_face < 0 or hit_param <= 0.0:
-                continue
-            if excluded_set and hit_face in excluded_set:
-                continue
-
-            # 3D Occlusion Blocker check (reject if any blocker mesh is closer to camera along this ray)
-            if blockers:
-                hit_world = (M_mesh_world @ np.array([hit_pt.x, hit_pt.y, hit_pt.z, 1.0]))[:3]
-                target_world_dist = float(np.linalg.norm(hit_world - cam_origin_world))
-                occluded_3d = False
-                ray_mc = rays_maya_cam[i]
-                for fn_b, b_accel, M_cam_to_b, M_b_world, b_orig_fp in blockers:
-                    b_dir = M_cam_to_b[:3, :3] @ ray_mc
-                    b_norm = float(np.linalg.norm(b_dir))
-                    if b_norm < 1e-8:
-                        continue
-                    b_dir /= b_norm
-                    b_hit = fn_b.closestIntersection(
-                        b_orig_fp,
-                        om2.MFloatVector(float(b_dir[0]), float(b_dir[1]), float(b_dir[2])),
-                        om2.MSpace.kObject,
-                        1e6,
-                        False,
-                        accelParams=b_accel,
-                    )
-                    if b_hit is not None:
-                        bh_pt, bh_param, bh_face, *_ = b_hit
-                        if bh_face >= 0 and bh_param > 0.0:
-                            bh_world = (M_b_world @ np.array([bh_pt.x, bh_pt.y, bh_pt.z, 1.0]))[:3]
-                            if float(np.linalg.norm(bh_world - cam_origin_world)) < target_world_dist - 1e-3:
-                                occluded_3d = True
-                                break
-                if occluded_3d:
-                    continue
-
-            try:
-                face_n = fn_mesh.getPolygonNormal(hit_face, om2.MSpace.kObject)
-                face_n.normalize()
-                ndotv = -(
-                    face_n.x * local_dir_fv.x
-                    + face_n.y * local_dir_fv.y
-                    + face_n.z * local_dir_fv.z
-                )
-                if ndotv < 0.22:
-                    continue
-            except Exception:
-                pass
-
-            obj_pts.append([
-                float(hit_pt.x * scale[0]),
-                float(hit_pt.y * scale[1]),
-                float(hit_pt.z * scale[2]),
-            ])
-            img_pts.append([u, v])
 
     if len(obj_pts) < 25 and not excluded_set and occ_mask_2d is None:
         v_obj, v_img = sample_visible_mesh_points(
             mesh_transform, camera_transform, K_img, img_w, img_h, max_points=120
         )
         if len(v_obj) > 0:
-            if obj_pts:
+            if len(obj_pts) > 0:
                 return np.vstack([obj_pts, v_obj]), np.vstack([img_pts, v_img])
             return v_obj, v_img
 
-    return (
-        np.array(obj_pts, dtype=np.float64) if obj_pts else np.empty((0, 3), dtype=np.float64),
-        np.array(img_pts, dtype=np.float64) if img_pts else np.empty((0, 2), dtype=np.float64),
-    )
+    return obj_pts, img_pts
 
 
 def sample_visible_mesh_points(
@@ -759,8 +835,28 @@ def _solve_step_pose(
     track_mode: str = "object",
     pyr_prev: Optional[list] = None,
     pyr_next: Optional[list] = None,
+    img_plane: Optional[str] = None,
+    rigid_session=None,
 ) -> Tuple[bool, Optional[np.ndarray], Optional[np.ndarray], float, int, str]:
-    """Compute next-frame (R_next, t_next, focal_scale) using Feature-Guided LK Flow + RANSAC + Robust LM."""
+    """Compute next-frame (R_next, t_next, focal_scale) using active Track Engine (XFeat/Silhouette/LK)."""
+    state = state_mod.GeoTrackerState.instance()
+    engine = str(getattr(state, "track_engine", "hybrid_xfeat") or "hybrid_xfeat")
+    if engine != "lk":
+        from maya_geotracker import rigid_tracker
+        ip = img_plane or get_camera_image_plane(camera_transform)
+        return rigid_tracker.solve_rigid_step_pose(
+            mesh_transform,
+            camera_transform,
+            gray_prev,
+            gray_next,
+            frame_prev,
+            frame_next,
+            override_prev_pose=override_prev_pose,
+            track_mode=track_mode,
+            img_plane=ip,
+            session=rigid_session,
+        )
+
     img_h, img_w = gray_prev.shape[:2]
 
     cmds.currentTime(frame_prev, edit=True)
@@ -771,7 +867,6 @@ def _solve_step_pose(
     K_prev = get_image_plate_intrinsics(camera_transform, img_w, img_h)
     R_prev, t_prev = camera_utils.get_object_to_cv_cam(mesh_transform, camera_transform)
 
-    state = state_mod.GeoTrackerState.instance()
     dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
     occ_prev = (
         load_2d_occlusion_mask(
@@ -917,6 +1012,8 @@ def track_step(
     track_mode: str = "object",
     pyr_prev: Optional[list] = None,
     pyr_next: Optional[list] = None,
+    img_plane: Optional[str] = None,
+    rigid_session=None,
 ) -> Tuple[bool, int, str]:
     ok, R_next, t_next, f_scale, n_inliers, msg = _solve_step_pose(
         mesh_transform,
@@ -928,6 +1025,8 @@ def track_step(
         track_mode=track_mode,
         pyr_prev=pyr_prev,
         pyr_next=pyr_next,
+        img_plane=img_plane,
+        rigid_session=rigid_session,
     )
     if not ok or R_next is None or t_next is None:
         return False, n_inliers, msg
@@ -986,6 +1085,11 @@ def track_range(
 
     tracked_count = 0
     total_steps = len(frames) - 1
+    rigid_session = None
+    if str(getattr(state, "track_engine", "hybrid_xfeat")) != "lk":
+        from maya_geotracker import rigid_tracker
+        rigid_session = rigid_tracker.RigidTrackSession()
+
     try:
         for i in range(total_steps):
             if state.cancel_tracking:
@@ -1001,6 +1105,7 @@ def track_range(
             ok, _inliers, msg = track_step(
                 mesh, cam, gray_prev, gray_next, f_prev, f_next,
                 track_mode=mode, pyr_prev=pyr_prev, pyr_next=pyr_next,
+                img_plane=img_plane, rigid_session=rigid_session,
             )
             state.last_status = msg
             if progress_cb:
@@ -1079,6 +1184,13 @@ def refine_between_pin_keyframes(
 
             # 1. Forward pass: f_start -> f_end - 1 (explicitly chaining prev pose so old keys never overwrite)
             mode = state.track_mode
+            use_rigid = str(getattr(state, "track_engine", "hybrid_xfeat")) != "lk"
+            if use_rigid:
+                from maya_geotracker import rigid_tracker
+                fwd_session = rigid_tracker.RigidTrackSession()
+            else:
+                fwd_session = None
+
             fwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_start: pinned_poses[f_start]}
             for f in range(f_start, f_end - 1):
                 if state.cancel_tracking:
@@ -1087,6 +1199,7 @@ def refine_between_pin_keyframes(
                     mesh, cam, grays[f], grays[f + 1], f, f + 1,
                     override_prev_pose=fwd_poses[f], track_mode=mode,
                     pyr_prev=pyrs[f], pyr_next=pyrs[f + 1],
+                    img_plane=img_plane, rigid_session=fwd_session,
                 )
                 if not ok or R_n is None or t_n is None:
                     return False, f"Forward refine failed at {f}->{f+1}: {msg}"
@@ -1096,6 +1209,7 @@ def refine_between_pin_keyframes(
                     progress_cb(done_ops, max(1, total_ops), f"[Refine Fwd] {msg}")
 
             # 2. Backward pass: f_end -> f_start + 1 (explicitly chaining prev pose)
+            bwd_session = rigid_tracker.RigidTrackSession() if use_rigid else None
             bwd_poses: Dict[int, Tuple[np.ndarray, np.ndarray]] = {f_end: pinned_poses[f_end]}
             for f in range(f_end, f_start + 1, -1):
                 if state.cancel_tracking:
@@ -1104,6 +1218,7 @@ def refine_between_pin_keyframes(
                     mesh, cam, grays[f], grays[f - 1], f, f - 1,
                     override_prev_pose=bwd_poses[f], track_mode=mode,
                     pyr_prev=pyrs[f], pyr_next=pyrs[f - 1],
+                    img_plane=img_plane, rigid_session=bwd_session,
                 )
                 if not ok or R_n is None or t_n is None:
                     return False, f"Backward refine failed at {f}->{f-1}: {msg}"

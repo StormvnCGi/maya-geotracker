@@ -20,6 +20,7 @@ from maya_geotracker import (
     pnp_solver,
     display_utils,
     tracker,
+    rigid_tracker,
     mesh_presets,
     texture_builder,
     face_align,
@@ -34,6 +35,13 @@ from maya_geotracker import (
 AXIS_NAMES = state_mod.AXIS_NAMES
 _WINDOW_INSTANCE: Optional["GeoTrackerWindow"] = None
 _CTX_INSTANCE_NAME = "geoTrackerPinContext1"
+
+TRACK_ENGINE_OPTIONS = [
+    ("Hybrid Neural (XFeat + LK — Anti-Drift)", "hybrid_xfeat"),
+    ("Hybrid Full (XFeat + Silhouette — All-Round)", "hybrid_full"),
+    ("Silhouette / Contour (SRT3D — Textureless)", "silhouette"),
+    ("Optical Flow (Fast LK — Classic)", "lk"),
+]
 
 TRACK_RES_OPTIONS = [
     ("Auto 1080p (Fast 4K)", 1920),
@@ -77,7 +85,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v0.9.4"
+    WINDOW_TITLE = "Maya GeoTracker v0.9.5"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -343,6 +351,22 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.sync_range_btn = QtWidgets.QPushButton("From Timeline")
         range_row.addWidget(self.sync_range_btn)
         tl.addLayout(range_row)
+
+        engine_row = QtWidgets.QHBoxLayout()
+        engine_row.setSpacing(5)
+        engine_row.addWidget(QtWidgets.QLabel("Engine:"))
+        self.track_engine_combo = QtWidgets.QComboBox()
+        for label, key in TRACK_ENGINE_OPTIONS:
+            self.track_engine_combo.addItem(label, key)
+        self.track_engine_combo.setToolTip(
+            "3D Rigid Object Tracking Engine:\n"
+            "- Hybrid Neural (XFeat + LK): XFeat ONNX + Bidirectional LK + Keyframe Anchors (resists drift & motion blur).\n"
+            "- Hybrid Full (XFeat + Silhouette): Fuses XFeat + LK + SRT3D contour tracking.\n"
+            "- Silhouette / Contour (SRT3D): For textureless/glossy objects; auto-snaps to Tab 2 Smart Select AI mask when 'Invert Mask' is ON.\n"
+            "- Optical Flow (Fast LK): Classic fast corner tracker."
+        )
+        engine_row.addWidget(self.track_engine_combo, 1)
+        tl.addLayout(engine_row)
 
         res_row = QtWidgets.QHBoxLayout()
         res_row.setSpacing(5)
@@ -992,6 +1016,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.clear_occ3d_btn.clicked.connect(self._on_clear_occ_3d)
 
         self.sync_range_btn.clicked.connect(self._sync_timeline_range)
+        self.track_engine_combo.currentIndexChanged.connect(self._on_track_engine_changed)
         self.track_res_combo.currentIndexChanged.connect(self._on_track_res_changed)
         self.track_zoom_cb.toggled.connect(self._on_track_zoom_toggled)
         self.lens_preset_combo.currentIndexChanged.connect(self._on_lens_preset_changed)
@@ -1689,6 +1714,17 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = "Cleared 3D Occlusion Blockers."
         self.state.notify()
 
+    def _on_track_engine_changed(self, idx: int):
+        eng = str(self.track_engine_combo.itemData(idx) or "hybrid_xfeat")
+        self.state.track_engine = eng
+        self.state.save_to_scene()
+        note = ""
+        if eng in ("hybrid_xfeat", "hybrid_full"):
+            ok_xf, xf_msg = rigid_tracker.is_xfeat_available()
+            note = f" ({xf_msg})" if not ok_xf else " (XFeat ONNX Ready)"
+        self.state.last_status = f"Track Engine set to: {self.track_engine_combo.itemText(idx)}{note}."
+        self.state.notify()
+
     def _on_track_res_changed(self, idx: int):
         max_dim = int(self.track_res_combo.itemData(idx) or 0)
         self.state.track_proxy_max_dim = max_dim
@@ -2180,6 +2216,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.seq_mask2d_cb.setChecked(self.state.mask_2d_sequence_mode)
         self.seq_mask2d_cb.blockSignals(False)
         self.occ3d_edit.setText(", ".join(self.state.occlusion_meshes))
+
+        self.track_engine_combo.blockSignals(True)
+        eng_idx = self.track_engine_combo.findData(str(getattr(self.state, "track_engine", "hybrid_xfeat")))
+        if eng_idx >= 0:
+            self.track_engine_combo.setCurrentIndex(eng_idx)
+        self.track_engine_combo.blockSignals(False)
 
         self.track_res_combo.blockSignals(True)
         res_idx = self.track_res_combo.findData(int(self.state.track_proxy_max_dim))
