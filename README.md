@@ -13,6 +13,8 @@ A model-based 3D rigid object, face, and camera tracker for **Autodesk Maya 2022
 
 https://github.com/user-attachments/assets/738256ed-fc1c-435d-b0b9-1685db962a61
 
+[![Maya GeoTracker Demo](https://img.youtube.com/viYtxpiLU49ZipIZ4j/maxresdefault.jpg)](https://youtu.be/YtxpiLU49ZipIZ4j)
+
 [![Maya GeoTracker Demo](https://img.youtube.com/vi/eXpCySAJITo/maxresdefault.jpg)](https://youtu.be/eXpCySAJITo)
 
 https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
