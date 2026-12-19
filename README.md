@@ -17,8 +17,6 @@ https://github.com/user-attachments/assets/738256ed-fc1c-435d-b0b9-1685db962a61
 
 [![Maya GeoTracker Demo](https://img.youtube.com/vi/eXpCySAJITo/maxresdefault.jpg)](https://youtu.be/eXpCySAJITo)
 
-https://github.com/user-attachments/assets/178c4bd6-aa47-4588-8dc8-8bf60e7a346f
-
 https://github.com/user-attachments/assets/9c501306-c5e1-4a98-b095-c56efb312dc2
 
 ---
