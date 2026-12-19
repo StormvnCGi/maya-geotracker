@@ -1,3 +1,5 @@
+
+
 # Maya GeoTracker
 
 A model-based 3D rigid object, face, and camera tracker for **Autodesk Maya 2022 – 2026** (`PySide2` / `PySide6` + Viewport 2.0 + OpenCV + SciPy + ONNX Runtime), inspired by KeenTools GeoTracker. Runs 100% locally inside Maya with zero external apps or CUDA required.
