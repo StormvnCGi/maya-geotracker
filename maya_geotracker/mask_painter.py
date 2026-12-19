@@ -1277,24 +1277,7 @@ class MaskPainterDialog(QtWidgets.QDialog):
             return cur_f, cur_f
 
     def _get_scene_fps(self) -> float:
-        fps_map = {
-            "game": 15.0,
-            "film": 24.0,
-            "pal": 25.0,
-            "ntsc": 30.0,
-            "show": 48.0,
-            "palf": 50.0,
-            "ntscf": 60.0,
-        }
-        try:
-            unit = cmds.currentUnit(q=True, time=True)
-            if unit in fps_map:
-                return fps_map[unit]
-            if unit.endswith("fps"):
-                return max(1.0, float(unit[:-3]))
-        except Exception:
-            pass
-        return 24.0
+        return camera_utils.fps_unit_to_float(camera_utils.get_maya_fps_unit())
 
     def _sync_timeline_bounds(self) -> None:
         f0, f1 = self._get_timeline_range()

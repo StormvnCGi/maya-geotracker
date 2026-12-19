@@ -100,8 +100,10 @@ def _get_frame_gray_and_pyramid(
 ) -> Tuple[Optional[np.ndarray], None, Optional[str]]:
     """Fetch CLAHE-enhanced grayscale frame from cache if analyzed, otherwise load on demand."""
     base_key = cmds.getAttr(f"{image_plane}.imageName") or image_plane
-    max_dim = int(state_mod.GeoTrackerState.instance().track_proxy_max_dim)
-    cache_key = (base_key, int(frame), max_dim)
+    st = state_mod.GeoTrackerState.instance()
+    max_dim = int(st.track_proxy_max_dim)
+    enh_mode = str(getattr(st, "track_plate_enhance", "standard") or "standard")
+    cache_key = (base_key, int(frame), max_dim, enh_mode)
     cached = _ANALYSIS_CACHE.get(cache_key)
     if cached is not None:
         return cached, None, None
@@ -109,7 +111,7 @@ def _get_frame_gray_and_pyramid(
     path = resolve_image_path_for_frame(image_plane, frame)
     if not path:
         return None, None, f"Missing image file for frame {frame}."
-    gray = _read_enhanced_gray(path, max_dim=max_dim)
+    gray = _read_enhanced_gray(path, max_dim=max_dim, enhance_mode=enh_mode)
     if gray is None:
         return None, None, f"Failed to read image: {path}"
     return gray, None, None
@@ -133,6 +135,7 @@ def analyze_range(
     frames = list(range(f0, f1 + 1))
     base_key = cmds.getAttr(f"{img_plane}.imageName") or img_plane
     max_dim = int(state.track_proxy_max_dim)
+    enh_mode = str(getattr(state, "track_plate_enhance", "standard") or "standard")
 
     state.tracking_active = True
     state.cancel_tracking = False
@@ -143,12 +146,12 @@ def analyze_range(
         for idx, f in enumerate(frames):
             if state.cancel_tracking:
                 return True, f"Analyze stopped ({loaded} frames cached)."
-            cache_key = (base_key, f, max_dim)
+            cache_key = (base_key, f, max_dim, enh_mode)
             if cache_key not in _ANALYSIS_CACHE:
                 path = resolve_image_path_for_frame(img_plane, f)
                 if not path:
                     return False, f"Missing image file for frame {f}."
-                gray = _read_enhanced_gray(path, max_dim=max_dim)
+                gray = _read_enhanced_gray(path, max_dim=max_dim, enhance_mode=enh_mode)
                 if gray is None:
                     return False, f"Failed to read image: {path}"
                 _ANALYSIS_CACHE[cache_key] = gray
@@ -220,7 +223,32 @@ def resolve_image_path_for_frame(image_plane: str, frame: int) -> Optional[str]:
     return candidate if os.path.isfile(candidate) else None
 
 
-def _read_enhanced_gray(path: str, max_dim: int = 0) -> Optional[np.ndarray]:
+def _read_enhanced_gray(
+    path: str, max_dim: int = 0, enhance_mode: str = "standard"
+) -> Optional[np.ndarray]:
+    if enhance_mode == "skin_detail":
+        bgr = cv2.imread(path, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        if max_dim and max_dim > 0:
+            h, w = bgr.shape[:2]
+            cur_max = max(h, w)
+            if cur_max > max_dim:
+                sc = float(max_dim) / float(cur_max)
+                bgr = cv2.resize(
+                    bgr, (max(2, int(round(w * sc))), max(2, int(round(h * sc)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+        # Skin micro-detail is strongest in Blue/Green channels (Red scatters flat under skin)
+        ch = np.clip(
+            0.65 * bgr[:, :, 0].astype(np.float32) + 0.35 * bgr[:, :, 1].astype(np.float32),
+            0.0, 255.0,
+        ).astype(np.uint8)
+        ch = cv2.bilateralFilter(ch, 5, 18, 18)
+        cl = cv2.createCLAHE(clipLimit=3.2, tileGridSize=(8, 8)).apply(ch)
+        blur = cv2.GaussianBlur(cl, (0, 0), 1.6)
+        return cv2.addWeighted(cl, 1.35, blur, -0.35, 0)
+
     gray = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
     if gray is None:
         return None
@@ -229,9 +257,18 @@ def _read_enhanced_gray(path: str, max_dim: int = 0) -> Optional[np.ndarray]:
         cur_max = max(h, w)
         if cur_max > max_dim:
             sc = float(max_dim) / float(cur_max)
-            new_w = max(2, int(round(w * sc)))
-            new_h = max(2, int(round(h * sc)))
-            gray = cv2.resize(gray, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            gray = cv2.resize(
+                gray, (max(2, int(round(w * sc))), max(2, int(round(h * sc)))),
+                interpolation=cv2.INTER_AREA,
+            )
+
+    if enhance_mode == "high_contrast":
+        gray = cv2.bilateralFilter(gray, 5, 15, 15)
+        lo, hi = np.percentile(gray, (2.0, 98.0))
+        if hi > lo + 1.0:
+            gray = np.clip((gray.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
+        return cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
+
     return _CLAHE.apply(gray)
 
 

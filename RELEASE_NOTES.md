@@ -1,4 +1,59 @@
-### What's New in v1.0.1 (Hotfix & FaceBuilder Upgrade)
+### What's New in v1.3.3 (Native Sculpt Brushes for Warp Keyframes)
+- **Sculpt Brush Toolbar (`5. Mesh Warp` → `3. Warp Keyframes & AdjustTrack`):** Added **`Grab Brush`**, **`Smooth Brush`**, **`Relax Brush`**, and **`Exit Brush`** wired to Maya's native `sculptMeshCacheCtx` (`mirror=0`, screen-space sizing) — fluidly drag mouth corners, cheeks, eyelids, or relax crinkles directly with a brush (`B+Drag` resize, `M+Drag` strength, `Shift+Drag` smooth), then click **`Mark Warp Key`**.
+- **Clean `polyTweak` Handling (`_zero_mesh_tweaks`):** Automatically zeroes and cleans up `polyTweak` nodes created by Maya's sculpt brushes alongside `.pnts[*]` and `tweak` deformers before capturing exact `AdjustTrack` deltas.
+
+### Previous v1.3.2 Highlights (Non-Destructive AdjustTrack Refine & Depth Continuity)
+- **Non-Destructive Mocha-Style Corrective `AdjustTrack` (`5. Mesh Warp` → `Refine Between Warp Keys`):**
+  - Preserves the **full shot range (`start_frame..end_frame`)** instead of truncating and freezing frames outside `[keys[0]..keys[-1]]`.
+  - Computes smooth **C1 Cubic Hermite corrective deltas** directly on top of your existing tracked `geoTrack_surfaceWarpBS` (excluding temporary `warpKey_*` targets), with `±12`-frame C1 falloff before the first key / after the last key — so frames outside your sculpted zone stay **100% untouched** and every Warp Key hits exact `0.0000 cm` match.
+  - Supports **even a single sculpted Warp Key** and multiple incremental refine passes.
+- **Depth-Preserving Viewing-Ray Continuity (`_solve_sparse_warp_step`):** Splits viewing-ray damping into a gentle global anchor (`0.04 * j2`) plus strong relative continuity (`0.55 * j2` on `D - D_prev`) so sculpted 3D depth is preserved in the fallback bidirectional optical-flow mode (which also tracks outward to `start_frame` and `end_frame` so no frame is ever frozen).
+- **Safer BlendShape Target Index Allocation (`mark_warp_keyframe`):** Uses `max(multiIndices) + 1` instead of `len(existing_tgts)` to avoid overwriting sparse target slots.
+
+### Previous v1.3.1 Highlights (Zero-Blur Anti-Pop Guards for Surface Mesh Warp)
+- **Aperture-Sliding & Divergent IC Guard:** Computes exact `2×2` Hessian eigenvalues (`lam_min >= 0.035 * lam_max`, 3% LM ridge) to reject 1D edges (eyelids/lips/jaw/hair lines) that slide sideways, adds per-patch cumulative drift clamping (`max_total_px`), monotone ZNCC acceptance (`zncc >= zncc_init - 0.01`), and tighter ZNCC gates (`0.74` / `0.76` / `0.80`).
+- **Pre-Solve Spatial Neighbor Outlier Filter & LK DIS-Agreement Gate:** Rejects LK anchor jumps exceeding `10 px` from DIS flow and runs 2 vectorized 1-ring neighbor consensus passes before Gauss-Newton — reverting isolated rogue jumps to DIS or interpolating cleanly from locked neighbors.
+- **Post-Solve Strain/Spike Guard & 1-Frame Temporal Despike:** Suppresses isolated vertex spikes exceeding `0.55×` local rest edge length (zero blur on smooth motion) and removes single-frame temporal pops before bake — protecting `Absolute Lock` even with `bake_smooth_win = 0`.
+
+### Previous v1.3.0 Highlights (Absolute Pixel-Glue Surface Warp & Incremental Paint Brush UX)
+- **1. Incremental Paint Brush & Region Editing (`5. Mesh Warp` → `1. Warp Region`):**
+  - **`Paint / Edit Brush`** automatically loads your existing active warp region into Maya's Paint Select Brush (`Shift+Drag` to add, `Ctrl+Drag` to erase, `B+Drag` to resize brush) so you never have to repaint from scratch.
+  - **`+ Add Region`** merges newly painted/selected areas onto the existing weight map (`max(old, new)`).
+  - **`- Erase Region`** subtracts areas incrementally with soft-selection feathering (or 1-ring rigid zeroing for hard selections).
+  - **`Set (Replace)`** replaces the entire region; **`Smooth Border`** runs 2-pass Laplacian feathering on the weight boundary; live vertex heatmap preview updates automatically after every edit.
+- **2. Absolute Pixel-Glue Surface Mesh Warp Solver (`Absolute Lock` Default):**
+  - Added **`Absolute Lock (100% Pixel Glue — Default)`** preset with ultra-low regularization (`lam_lap=0.055`, `lam_temp=0.006`, `relax_iters=0`, `bake_smooth_win=0`) so deformed vertices lock tightly onto footage pixels without lag or shrinkage.
+  - Upgraded Photometric IC to **2-stage coarse-to-fine (`11×11 -> 7×7`)** with shared `Scharr` gradients and strong reference-lock confidence (`1.50..2.40`), plus `11×11` `prev -> next` fallback polish for smooth skin.
+  - Scaled Gauss-Newton step/total displacement clamps to footage resolution (`max(w, h) / 1280`), raised default GN iterations to `3` with tighter CG (`rtol=5e-4`), switched DIS pre-filter to crisp `(3, 3), 0.6` on zero-relax modes, and balanced MediaPipe 478 weights (`expr=4.5, contour=0.18, other=0.85`).
+- **3. 4K Proxy MP478 Scale Fix (`face_tracker.py`):** Rescaled MediaPipe 478 coordinates from full-res BGR to proxy `(img_w, img_h)` in both `track_blendshapes_range` and `track_face_joint_range`.
+
+### Previous v1.2.0 Highlights (Mocha-PowerMesh-Grade Surface Mesh Warp)
+- **1. Direct Photometric Inverse Compositional Patch Refinement (`5. Mesh Warp` → `Photometric Patch (Mocha-Style)`):** Aligns warped `7×7` perspective-correct surface intensity patches directly against the Reference Frame (plus `prev -> next` fallback polish on newly visible skin/cloth) using vectorized `cv2.remap` + `2×2` IC Gauss-Newton + ZNCC gating — locks tightly onto smooth skin, fabric, and hands even without facial landmarks.
+- **2. Warp Keyframes & Bidirectional Sculpt-and-Refine (`AdjustTrack`):** Sculpt/move vertices directly on the mesh at any frame (e.g. `F37`), click **`Mark Warp Key`** (auto-clears tweaks & adds zero-jump corrective persistence), then click **`Refine Between Warp Keys (Bidirectional)`** to track forward & backward between every keyframe pair with C1 Cubic Hermite blending and exact pinned-key preservation.
+- **3. Auto-Adaptive SVD (`<= 0.05 mm`) & Lossless Full-Rank Bake (`0.000 mm`):** Choose between **`Auto-Adaptive SVD`** (`variance >= 99.99%` and `max recon err <= 0.005 cm`, up to `120` modes) or **`Lossless Full-Rank`** (`0.0000 cm` exact, crash-proof, self-contained in `.ma`/`.mb` with zero external cache files) — both support **`Relax Surface`**, **`Smooth Curves`**, live **`Warp Strength (Envelope)`**, and **`.abc`** export.
+
+### Previous v1.1.0 Highlights (3D Surface Mesh Warp & 19-Rate FPS Sync)
+- **New `5. Mesh Warp` Tab (`maya_geotracker/mesh_warp.py`):** Paint or soft-select any moving mesh region (cheeks, nose, lips, eyelids, cloth, hands) and deform its vertices directly onto footage pixel motion with near-zero slip — works standalone (with `geoTrack_faceBS.envelope = 0`) or layered cleanly on top of BlendShapes.
+- **Interactive Brush & Weight Controls:**
+  - **`Paint Brush (Soft Sel)`** (Vertex Mode + Soft Selection + Paint Select Brush), **`Set Region from Selection`** (captures soft-selection weights or auto-feathers hard selections 3 rings), **`Auto Face Skin`** (ICT-FaceKit skin `1.0` with hair/neck pinned at `0.0`), **`Pin Selected Rigid (0)`**, and checkable **`Preview Weights`** (Blue `0` → Yellow `0.5` → Red `1.0` vertex color heatmap).
+- **Zero-Slip Hybrid Deform Solver:**
+  - **Layer 1:** Tight-ROI Bidirectional **DIS Optical Flow** (`PRESET_MEDIUM`, `finestScale=0`, `varRefIters=5`, leverages `Plate Enhance: Skin Detail`).
+  - **Layer 2:** Optional **Ref-Frame Anchor (LK + NCC)** prevents long-shot accumulation drift.
+  - **Layer 3:** Optional **MediaPipe 478 Exact Landmark Lock** (barycentric sparse constraints calibrated at Reference Frame) locks eyes, brows, lips, and nostrils tightly.
+  - **Layer 4:** Scale-invariant Sparse SPD Gauss-Newton elastic solver (`Elastic Skin`, `Soft Cloth`, `Smooth Low-Jitter`) + Savitzky-Golay polish.
+- **Native Maya SVD Baking (`geoTrack_surfaceWarpBS`):** Compresses frame deformations via Truncated SVD (`>= 99.95%` variance) into a native `blendShape` evaluated **after** `geoTrack_faceBS` (no `frontOfChain=True`), with a live **`Warp Strength (Envelope)`** slider (`0–100%`) and seamless **Alembic (`.abc`)** export.
+- **Full 19-Rate FPS Support & Exact Timeline Sync (`camera_utils.py`, `ui.py`, `mask_painter.py`):** Expanded from 6 to 19 Maya-verified standard FPS units (`12`, `15`, `16`, `23.976`, `24`, `25`, `29.97`, `29.97 DF`, `30`, `47.952`, `48`, `50`, `59.94`, `60`, `90`, `100`, `119.88`, `120`, `240`), fixed silent `25 fps (PAL)` fallback/overwrite, dynamically displays any custom Maya time unit via `timeUnitChanged`, snaps `currentTime` to exact integer frames on unit switch, and saves `.geotracker_fps.json` sidecar when extracting video frames.
+
+### Previous v1.0.2 Highlights (FaceTrack Expressions v2 & 1-Click Face Masks)
+- **Full 53-Target ICT Light-Stage FACS BlendShapes (`assets/ict_vfx_head_facs.npz`):** Expanded from 17 to 53 anatomically accurate FACS shapes including `noseSneer_L/R`, `eyeSquint_L/R`, `eyeWide_L/R`, `mouthUpperUp_L/R`, `mouthLowerDown_L/R`, `mouthShrugUpper/Lower`, `mouthPress_L/R`, `mouthStretch_L/R`, `mouthDimple_L/R`, `mouthRollUpper/Lower`, `cheekPuff_L/R`, and `jawForward/Left/Right` (plus 1-click **`Rebuild Full FACS`** upgrade button that preserves reshaped face geometry).
+- **Hybrid FaceTrack Expressions v2 (`face_tracker.py`):**
+  - Combines **MediaPipe 478 Dense Landmarks** (neutral-frame static offset calibrated + normal-based 3/4 visibility gating) with **visibility-gated, spatially balanced Optical Flow** and an exact **analytical Jacobian solver** (explicit Pseudo-Huber loss on 2D observations only + strict quadratic L2 temporal/neutral/symmetry regularizers) — eliminating single-frame jitter pops and runaway eye/brow overshoot.
+  - **Jacobian-Normalized Damping:** Scales temporal smoothness & neutral sparsity per target by its true pixel Jacobian sensitivity so subtle eyelid/nostril/lip shapes respond cleanly alongside large jaw motions.
+  - **Symmetry Coupling (3/4 View), Joint Rigid + Expressions & Auto-Smooth:** Soft L/R coupling keeps occluded far-side expressions natural on 3/4 turns; **`Track Rigid + Expressions`** runs unified zero-slip joint 6-DoF + 53-FACS tracking on ICT-FaceKit meshes with light post-track Savitzky-Golay smoothing and `_suspend_viewport_refresh()` flicker-free playback.
+- **`Plate Enhance` Pre-Processing (`1. Track`):** RAM-only **`Standard`**, **`Skin Detail (Blue/Green Boost)`**, and **`Flat Log / Low-Light Boost`** modes pull out micro-texture for Optical Flow & XFeat on smooth skin or flat footage without affecting Viewport color or MediaPipe RGB inference.
+- **1-Click Face Surface Mask Presets (`2. Masks`):** Instant **`Hair/Forehead`** (now also excludes back/side hair & lower neck on full `Head` meshes), **`Eyes`**, **`Mouth/Nose`**, and **`Auto Rigid Face`** exclusion presets for ICT-FaceKit `Head` and `Face Mask` meshes.
+
+### Previous v1.0.1 Highlights
 - **FaceBuilder-Grade Reshape Face (`4. FaceTrack`):** Upgraded to upright **`256×256` MediaPipe Face Landmarker V2 (`478` dense landmarks, Apache-2.0)** + **Exact Left-Right Symmetric 3DMM PCA** + **Dynamic Sliding Occluding Contour** (3/4 & profile cheek/jaw fitting) + scale-invariant **Symmetric Local Elastic Gaussian-RBF Deformation**.
 - **Anti-Drift & Fast-Motion Rigid Tracking (`1. Track`):** Speed-invariant RANSAC LK health gating + coherent-drift Keyframe Anchor protection.
 - **`Est. Focal` Collapse Safeguards:** Clamped to realistic `[18–200 mm]` VFX focal bounds, requires `6+` pins with improvement gating, disables single-frame Z-degenerate focal solving during Reshape, and rescales stored pin rays across all pinned frames (plus `[14–250 mm]` Zoom Tracking bounds).

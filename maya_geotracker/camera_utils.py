@@ -1,5 +1,6 @@
 """Camera intrinsics, Maya <-> OpenCV coordinate conversion, and mesh raycasting utilities."""
 
+import json
 import os
 import re
 from typing import Callable, Optional, Tuple
@@ -436,18 +437,69 @@ def detect_image_sequence_range(file_path: str) -> Tuple[bool, int, int]:
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 
 FPS_OPTIONS = [
+    ("12 fps", "12fps"),
+    ("15 fps (Game)", "game"),
+    ("16 fps", "16fps"),
+    ("23.976 fps (NTSC Film)", "23.976fps"),
     ("24 fps (Film)", "film"),
     ("25 fps (PAL)", "pal"),
-    ("29.97 fps", "29.97fps"),
-    ("30 fps (NTSC)", "ntsc"),
-    ("50 fps", "palf"),
+    ("29.97 fps (NTSC)", "29.97fps"),
+    ("29.97 fps DF", "29.97df"),
+    ("30 fps", "ntsc"),
+    ("47.952 fps", "47.952fps"),
+    ("48 fps (HFR)", "show"),
+    ("50 fps (PAL HFR)", "palf"),
+    ("59.94 fps (HD/Broadcast)", "59.94fps"),
     ("60 fps", "ntscf"),
+    ("90 fps", "90fps"),
+    ("100 fps", "100fps"),
+    ("119.88 fps", "119.88fps"),
+    ("120 fps", "120fps"),
+    ("240 fps", "240fps"),
 ]
-DEFAULT_FPS_UNIT = "pal"  # 25 fps default
+_NAMED_FPS_MAP = {
+    "game": 15.0,
+    "film": 24.0,
+    "pal": 25.0,
+    "ntsc": 30.0,
+    "show": 48.0,
+    "palf": 50.0,
+    "ntscf": 60.0,
+    "29.97df": 29.97,
+    "59.94df": 59.94,
+}
+_FPS_SIDECAR_NAME = ".geotracker_fps.json"
+DEFAULT_FPS_UNIT = "pal"  # 25 fps fallback only when no Maya/video unit exists
 
 
 def is_video_file(file_path: str) -> bool:
     return os.path.splitext(file_path)[1].lower() in VIDEO_EXTENSIONS
+
+
+def fps_unit_to_float(unit_name: str) -> float:
+    """Convert any Maya time unit name (named, `*fps`, or drop-frame `*df`) to float FPS."""
+    u = str(unit_name or "").strip().lower()
+    if u in _NAMED_FPS_MAP:
+        return _NAMED_FPS_MAP[u]
+    for suffix in ("fps", "df"):
+        if u.endswith(suffix):
+            try:
+                return max(1.0, float(u[:-len(suffix)]))
+            except ValueError:
+                pass
+    try:
+        return max(1.0, float(u))
+    except ValueError:
+        return 24.0
+
+
+def format_fps_unit_label(unit_name: str) -> str:
+    """Return a clean human-readable label for any Maya time unit (including custom rates)."""
+    u = str(unit_name or "").strip()
+    for label, unit in FPS_OPTIONS:
+        if unit == u:
+            return label
+    return f"{fps_unit_to_float(u):g} fps ({u})" if u else "24 fps (Film)"
 
 
 def get_maya_fps_unit() -> str:
@@ -458,9 +510,14 @@ def get_maya_fps_unit() -> str:
 
 
 def set_maya_fps_safe(unit_name: str) -> bool:
-    """Change Maya's time unit WITHOUT rescaling/shifting existing keyframes."""
+    """Change Maya's time unit WITHOUT rescaling keyframes and snap currentTime to integer frame."""
     try:
         cmds.currentUnit(time=unit_name, updateAnimation=False)
+        try:
+            cur_f = int(round(cmds.currentTime(query=True)))
+            cmds.currentTime(cur_f, edit=True)
+        except Exception:
+            pass
         return True
     except Exception:
         return False
@@ -537,28 +594,63 @@ def check_or_sync_camera_gate(camera_transform: str, apply_sync: bool = False) -
 
 
 def _set_maya_fps_from_video(fps: float) -> Optional[str]:
-    """Match Maya's time unit to the closest standard video FPS."""
+    """Match Maya's time unit to the closest standard (or custom) video FPS."""
     if fps <= 0:
         return None
     fps_map = [
+        (12.0, "12fps"),
+        (15.0, "game"),
+        (16.0, "16fps"),
         (23.976, "23.976fps"),
         (24.0, "film"),
         (25.0, "pal"),
         (29.97, "29.97fps"),
         (30.0, "ntsc"),
+        (47.952, "47.952fps"),
         (48.0, "show"),
         (50.0, "palf"),
         (59.94, "59.94fps"),
         (60.0, "ntscf"),
+        (90.0, "90fps"),
+        (100.0, "100fps"),
+        (119.88, "119.88fps"),
+        (120.0, "120fps"),
+        (240.0, "240fps"),
     ]
     closest_fps, unit_name = min(fps_map, key=lambda item: abs(item[0] - fps))
     if abs(closest_fps - fps) <= 1.2:
-        try:
-            cmds.currentUnit(time=unit_name, updateAnimation=False)
+        if set_maya_fps_safe(unit_name):
             return unit_name
-        except Exception:
-            pass
+    custom_unit = f"{round(float(fps), 3):g}fps"
+    if set_maya_fps_safe(custom_unit):
+        return custom_unit
     return None
+
+
+def _write_fps_sidecar(out_dir: str, fps: float, maya_unit: Optional[str]) -> None:
+    """Save original video FPS sidecar next to extracted frames for exact reload later."""
+    try:
+        sidecar_path = os.path.join(out_dir, _FPS_SIDECAR_NAME)
+        payload = {"fps": round(float(fps), 4), "maya_unit": str(maya_unit or "")}
+        with open(sidecar_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+    except Exception:
+        pass
+
+
+def _read_fps_sidecar(file_path: str) -> Optional[str]:
+    """Read `.geotracker_fps.json` next to an image sequence if available."""
+    try:
+        folder = os.path.dirname(file_path)
+        sidecar_path = os.path.join(folder, _FPS_SIDECAR_NAME)
+        if not os.path.isfile(sidecar_path):
+            return None
+        with open(sidecar_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        unit = str(data.get("maya_unit", "") or "").strip()
+        return unit or None
+    except Exception:
+        return None
 
 
 def extract_video_to_image_sequence(
@@ -591,7 +683,8 @@ def extract_video_to_image_sequence(
         existing_jpgs = [f for f in os.listdir(out_dir) if f.lower().endswith(".jpg")]
         if total_est > 0 and abs(len(existing_jpgs) - total_est) <= 2:
             cap.release()
-            _set_maya_fps_from_video(fps)
+            matched_unit = _set_maya_fps_from_video(fps)
+            _write_fps_sidecar(out_dir, fps, matched_unit)
             return first_frame_path, len(existing_jpgs), fps
 
     idx = 0
@@ -611,7 +704,8 @@ def extract_video_to_image_sequence(
     if idx == 0:
         raise RuntimeError(f"No frames could be decoded from video: {video_path}")
 
-    _set_maya_fps_from_video(fps)
+    matched_unit = _set_maya_fps_from_video(fps)
+    _write_fps_sidecar(out_dir, fps, matched_unit)
     return first_frame_path, idx, fps
 
 
@@ -627,8 +721,12 @@ def create_camera_from_footage(
     """
     if is_video_file(file_path):
         file_path, _count, _fps = extract_video_to_image_sequence(file_path, progress_cb=progress_cb)
-    elif sequence_fps_unit:
-        set_maya_fps_safe(sequence_fps_unit)
+    else:
+        sidecar_unit = _read_fps_sidecar(file_path)
+        if sidecar_unit:
+            set_maya_fps_safe(sidecar_unit)
+        elif sequence_fps_unit and sequence_fps_unit != get_maya_fps_unit():
+            set_maya_fps_safe(sequence_fps_unit)
 
     img = cv2.imread(file_path, cv2.IMREAD_UNCHANGED)
     img_h, img_w = (img.shape[0], img.shape[1]) if img is not None else (1080, 1920)

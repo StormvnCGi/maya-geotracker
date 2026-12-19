@@ -12,6 +12,7 @@ OVERLAY_NODE_TYPE = "geoTrackerOverlay"
 PERSIST_ATTR_NAME = "geoTrackerSessionJson"
 AXIS_NAMES = ("tx", "ty", "tz", "rx", "ry", "rz")
 TRACK_ENGINES = ("hybrid_xfeat", "hybrid_full", "silhouette", "lk")
+PLATE_ENHANCE_MODES = ("standard", "skin_detail", "high_contrast")
 
 
 @dataclass
@@ -72,6 +73,8 @@ class GeoTrackerState:
         self.blendshape_node: str = ""
         self.blendshape_targets: List[str] = []
         self.face_neutral_frame: int = 1
+        self.face_symmetry_coupling: bool = True
+        self.face_refine_rigid: bool = False
         self.identity_coeffs: List[float] = []
         self.local_reshape_handles: List[dict] = []
         self.live_reshape_face: bool = False
@@ -82,6 +85,21 @@ class GeoTrackerState:
 
         # v0.9.5: Open-Source 3D Rigid Object Tracking Suite (XFeat ONNX + SRT3D Silhouette)
         self.track_engine: str = "hybrid_xfeat"
+        self.track_plate_enhance: str = "standard"
+
+        # v1.1.0: 3D Surface Mesh Warp (Brush / Soft-Selection Non-Rigid Deform Tracker)
+        self.mesh_warp_weights: Dict[int, float] = {}
+        self.mesh_warp_ref_frame: int = 1
+        self.mesh_warp_stiffness: str = "absolute_lock"
+        self.mesh_warp_ref_anchor: bool = True
+        self.mesh_warp_lock_landmarks: bool = True
+        self.mesh_warp_node: str = ""
+
+        # v1.2.0: Mocha-PowerMesh-Grade Warp (Photometric IC + Warp Keyframes + Adaptive SVD / .mcx Cache)
+        self.mesh_warp_use_photometric: bool = True
+        self.mesh_warp_bake_mode: str = "adaptive_svd"
+        # frame -> {vid: [dx, dy, dz]}
+        self.mesh_warp_keyframes: Dict[int, Dict[int, List[float]]] = {}
 
         self._undo_stack: List[dict] = []
         self._redo_stack: List[dict] = []
@@ -422,6 +440,8 @@ class GeoTrackerState:
             "blendshape_node": self.blendshape_node,
             "blendshape_targets": list(self.blendshape_targets),
             "face_neutral_frame": int(self.face_neutral_frame),
+            "face_symmetry_coupling": bool(self.face_symmetry_coupling),
+            "face_refine_rigid": bool(self.face_refine_rigid),
             "identity_coeffs": [float(v) for v in self.identity_coeffs],
             "local_reshape_handles": copy.deepcopy(self.local_reshape_handles),
             "live_reshape_face": bool(self.live_reshape_face),
@@ -430,6 +450,27 @@ class GeoTrackerState:
             "reshape_lock_symmetry": bool(self.reshape_lock_symmetry),
             "reshape_estimate_focal": bool(self.reshape_estimate_focal),
             "track_engine": str(self.track_engine),
+            "track_plate_enhance": str(self.track_plate_enhance),
+            "mesh_warp_weights": {
+                str(int(k)): round(float(v), 4)
+                for k, v in self.mesh_warp_weights.items()
+                if float(v) > 1e-4
+            },
+            "mesh_warp_ref_frame": int(self.mesh_warp_ref_frame),
+            "mesh_warp_stiffness": str(self.mesh_warp_stiffness),
+            "mesh_warp_ref_anchor": bool(self.mesh_warp_ref_anchor),
+            "mesh_warp_lock_landmarks": bool(self.mesh_warp_lock_landmarks),
+            "mesh_warp_node": str(self.mesh_warp_node),
+            "mesh_warp_use_photometric": bool(self.mesh_warp_use_photometric),
+            "mesh_warp_bake_mode": str(self.mesh_warp_bake_mode),
+            "mesh_warp_keyframes": {
+                str(int(f)): {
+                    str(int(vid)): [round(float(c), 5) for c in delta]
+                    for vid, delta in vmap.items()
+                    if len(delta) == 3 and (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) > 1e-8
+                }
+                for f, vmap in self.mesh_warp_keyframes.items()
+            },
         }
 
     def from_dict(self, payload: dict) -> None:
@@ -486,6 +527,10 @@ class GeoTrackerState:
         self.blendshape_node = bs_node if (bs_node and cmds.objExists(bs_node)) else ""
         self.blendshape_targets = [str(t) for t in payload.get("blendshape_targets", []) if t]
         self.face_neutral_frame = int(payload.get("face_neutral_frame", 1) if payload.get("face_neutral_frame") is not None else 1)
+        sym_cpl = payload.get("face_symmetry_coupling", True)
+        self.face_symmetry_coupling = True if sym_cpl is None else bool(sym_cpl)
+        ref_rig = payload.get("face_refine_rigid", False)
+        self.face_refine_rigid = False if ref_rig is None else bool(ref_rig)
         self.identity_coeffs = [float(v) for v in payload.get("identity_coeffs", [])]
         raw_handles = payload.get("local_reshape_handles", [])
         self.local_reshape_handles = copy.deepcopy(raw_handles) if isinstance(raw_handles, list) else []
@@ -500,6 +545,54 @@ class GeoTrackerState:
         self.reshape_estimate_focal = False if est_fl is None else bool(est_fl)
         eng = str(payload.get("track_engine", "hybrid_xfeat") or "hybrid_xfeat")
         self.track_engine = eng if eng in TRACK_ENGINES else "hybrid_xfeat"
+        enh = str(payload.get("track_plate_enhance", "standard") or "standard")
+        self.track_plate_enhance = enh if enh in PLATE_ENHANCE_MODES else "standard"
+        raw_mw = payload.get("mesh_warp_weights", {})
+        if isinstance(raw_mw, dict):
+            self.mesh_warp_weights = {
+                int(k): round(float(v), 4)
+                for k, v in raw_mw.items()
+                if float(v) > 1e-4
+            }
+        else:
+            self.mesh_warp_weights = {}
+        mw_ref = payload.get("mesh_warp_ref_frame", 1)
+        self.mesh_warp_ref_frame = int(mw_ref if mw_ref is not None else 1)
+        mw_stiff = str(payload.get("mesh_warp_stiffness", "elastic_skin") or "elastic_skin")
+        self.mesh_warp_stiffness = mw_stiff if mw_stiff in ("elastic_skin", "soft_cloth", "smooth_low_jitter") else "elastic_skin"
+        mw_anc = payload.get("mesh_warp_ref_anchor", True)
+        self.mesh_warp_ref_anchor = True if mw_anc is None else bool(mw_anc)
+        mw_lm = payload.get("mesh_warp_lock_landmarks", True)
+        self.mesh_warp_lock_landmarks = True if mw_lm is None else bool(mw_lm)
+        mw_node = str(payload.get("mesh_warp_node", "") or "")
+        self.mesh_warp_node = mw_node if (mw_node and cmds.objExists(mw_node)) else ""
+        mw_photo = payload.get("mesh_warp_use_photometric", True)
+        self.mesh_warp_use_photometric = True if mw_photo is None else bool(mw_photo)
+        mw_bmode = str(payload.get("mesh_warp_bake_mode", "adaptive_svd") or "adaptive_svd")
+        if mw_bmode == "geom_cache":
+            mw_bmode = "lossless"
+        self.mesh_warp_bake_mode = mw_bmode if mw_bmode in ("adaptive_svd", "lossless") else "adaptive_svd"
+        raw_wk = payload.get("mesh_warp_keyframes", {})
+        parsed_wk: Dict[int, Dict[int, List[float]]] = {}
+        if isinstance(raw_wk, dict):
+            for f_str, vmap in raw_wk.items():
+                if not isinstance(vmap, dict):
+                    continue
+                try:
+                    f_int = int(f_str)
+                except ValueError:
+                    continue
+                parsed_vmap: Dict[int, List[float]] = {}
+                for vid_str, delta in vmap.items():
+                    if isinstance(delta, (list, tuple)) and len(delta) == 3:
+                        try:
+                            d = [round(float(delta[0]), 5), round(float(delta[1]), 5), round(float(delta[2]), 5)]
+                            if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > 1e-8:
+                                parsed_vmap[int(vid_str)] = d
+                        except ValueError:
+                            continue
+                parsed_wk[f_int] = parsed_vmap
+        self.mesh_warp_keyframes = parsed_wk
 
         max_id = max((p.pin_id for p in self.pins), default=0)
         self._next_pin_id = max(int(payload.get("next_pin_id", 1)), max_id + 1)
@@ -534,6 +627,8 @@ class GeoTrackerState:
         self.blendshape_node = ""
         self.blendshape_targets = []
         self.face_neutral_frame = 1
+        self.face_symmetry_coupling = True
+        self.face_refine_rigid = False
         self.identity_coeffs = []
         self.local_reshape_handles = []
         self.live_reshape_face = False
@@ -542,6 +637,16 @@ class GeoTrackerState:
         self.reshape_lock_symmetry = True
         self.reshape_estimate_focal = False
         self.track_engine = "hybrid_xfeat"
+        self.track_plate_enhance = "standard"
+        self.mesh_warp_weights = {}
+        self.mesh_warp_ref_frame = 1
+        self.mesh_warp_stiffness = "elastic_skin"
+        self.mesh_warp_ref_anchor = True
+        self.mesh_warp_lock_landmarks = True
+        self.mesh_warp_node = ""
+        self.mesh_warp_use_photometric = True
+        self.mesh_warp_bake_mode = "adaptive_svd"
+        self.mesh_warp_keyframes = {}
         self._undo_stack.clear()
         self._redo_stack.clear()
         self.last_mean_error = 0.0
@@ -573,6 +678,9 @@ class GeoTrackerState:
             or self.blendshape_node
             or self.identity_coeffs
             or self.local_reshape_handles
+            or self.mesh_warp_weights
+            or self.mesh_warp_node
+            or self.mesh_warp_keyframes
         )
         node = self._get_or_create_storage_node(create=need_node)
         if not node or not cmds.objExists(node):

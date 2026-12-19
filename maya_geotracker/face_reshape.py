@@ -207,7 +207,25 @@ def _get_facs_archive() -> Optional[Tuple[List[str], np.ndarray]]:
         return None
 
 
-def load_expression_basis(mesh_transform: str) -> Optional[Tuple[List[str], np.ndarray]]:
+_CORE_RESHAPE_EXPRS = frozenset({
+    "jawOpen",
+    "mouthSmile_L", "mouthSmile_R",
+    "mouthFrown_L", "mouthFrown_R",
+    "mouthFunnel", "mouthPucker",
+    "mouthUpperUp_L", "mouthUpperUp_R",
+    "noseSneer_L", "noseSneer_R",
+    "browInnerUp_L", "browInnerUp_R", "browInnerUp",
+    "browDown_L", "browDown_R",
+    "browOuterUp_L", "browOuterUp_R",
+    "eyeBlink_L", "eyeBlink_R",
+    "eyeSquint_L", "eyeSquint_R",
+    "cheekSquint_L", "cheekSquint_R",
+})
+
+
+def load_expression_basis(
+    mesh_transform: str, core_only: bool = True
+) -> Optional[Tuple[List[str], np.ndarray]]:
     """Return (target_names, exp_deltas (E, N, 3)) matching `mesh_transform`'s vertex layout."""
     arch = _get_facs_archive()
     if arch is None:
@@ -217,10 +235,20 @@ def load_expression_basis(mesh_transform: str) -> Optional[Tuple[List[str], np.n
     vmap = _get_source_vert_map(mesh_transform, n_v, deltas_full.shape[1])
 
     if vmap is not None:
-        return list(t_names), deltas_full[:, vmap, :].copy()
-    if n_v == deltas_full.shape[1]:
-        return list(t_names), deltas_full.copy()
-    return None
+        sel_names = list(t_names)
+        sel_deltas = deltas_full[:, vmap, :].copy()
+    elif n_v == deltas_full.shape[1]:
+        sel_names = list(t_names)
+        sel_deltas = deltas_full.copy()
+    else:
+        return None
+
+    if core_only and len(sel_names) > len(_CORE_RESHAPE_EXPRS):
+        keep = [i for i, n in enumerate(sel_names) if n in _CORE_RESHAPE_EXPRS]
+        if len(keep) >= 8:
+            sel_names = [sel_names[i] for i in keep]
+            sel_deltas = sel_deltas[keep]
+    return sel_names, sel_deltas
 
 
 def _ensure_blendshape_node(mesh_transform: str) -> Optional[str]:
@@ -555,10 +583,10 @@ def _get_mp478_session():
         return None
 
 
-def detect_dense_landmarks_2d(
+def detect_dense_landmarks_with_crop(
     bgr_img: np.ndarray,
-) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray, str]]:
-    """Detect face via YuNet and extract 478 upright MediaPipe V2 landmarks (or PFLD 68 fallback)."""
+) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, Optional[np.ndarray], np.ndarray, str]]:
+    """Detect face via YuNet and return (bbox, pts_xy_img, pts_xyz_crop256, lm5_2d, backend)."""
     from maya_geotracker import face_align
 
     yh = face_align._detect_face_yunet(bgr_img)
@@ -604,14 +632,25 @@ def detect_dense_landmarks_2d(
             if presence_ok and len(coord_out) >= 468:
                 M_inv = cv2.invertAffineTransform(M)
                 pts_xy = (coord_out[:, :2] @ M_inv[:, :2].T) + M_inv[:, 2]
-                return bbox, pts_xy, lm5_2d, "MP478"
+                return bbox, pts_xy, coord_out, lm5_2d, "MP478"
         except Exception:
             pass
 
     pfld = detect_68_landmarks_2d(bgr_img)
     if pfld is not None:
-        return pfld[0], pfld[1], pfld[2], "PFLD68"
+        return pfld[0], pfld[1], None, pfld[2], "PFLD68"
     return None
+
+
+def detect_dense_landmarks_2d(
+    bgr_img: np.ndarray,
+) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray, np.ndarray, str]]:
+    """Detect face via YuNet and extract 478 upright MediaPipe V2 landmarks (or PFLD 68 fallback)."""
+    det = detect_dense_landmarks_with_crop(bgr_img)
+    if det is None:
+        return None
+    bbox, pts_xy, _crop_xyz, lm5_2d, backend = det
+    return bbox, pts_xy, lm5_2d, backend
 
 
 def detect_68_landmarks_2d(

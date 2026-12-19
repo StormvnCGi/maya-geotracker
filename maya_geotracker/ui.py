@@ -28,6 +28,7 @@ from maya_geotracker import (
     mask_painter,
     face_tracker,
     face_reshape,
+    mesh_warp,
     icons,
 )
 
@@ -49,6 +50,12 @@ TRACK_RES_OPTIONS = [
     ("720p (Ultra Fast)", 1280),
 ]
 
+PLATE_ENHANCE_OPTIONS = [
+    ("Standard (Default CLAHE)", "standard"),
+    ("Skin Detail (Blue/Green Boost)", "skin_detail"),
+    ("Flat Log / Low-Light Boost", "high_contrast"),
+]
+
 AE_SCALE_OPTIONS = [
     ("1x (Native cm)", 1.0),
     ("10x", 10.0),
@@ -57,9 +64,9 @@ AE_SCALE_OPTIONS = [
 ]
 
 FACE_DAMPING_OPTIONS = [
-    ("Responsive (Fast Mouth/Blinks)", 0.25, 0.08),
-    ("Balanced (Default)", 0.50, 0.15),
-    ("Smooth (Low Jitter)", 0.85, 0.25),
+    ("Responsive (Fast Mouth/Blinks)", 0.20, 0.06),
+    ("Balanced (Default)", 0.42, 0.12),
+    ("Smooth (Low Jitter)", 0.75, 0.20),
 ]
 
 RESHAPE_RIGIDITY_OPTIONS = [
@@ -67,6 +74,18 @@ RESHAPE_RIGIDITY_OPTIONS = [
     ("Balanced — Recommended (3.5)", 3.5),
     ("Strict Anatomy (7.0)", 7.0),
     ("PCA Only — No Elastic (12.0)", 12.0),
+]
+
+MESH_WARP_STIFFNESS_OPTIONS = [
+    ("Absolute Lock (100% Pixel Glue — Default)", "absolute_lock"),
+    ("Elastic Skin (Face / Body)", "elastic_skin"),
+    ("Soft Cloth / Loose Fabric", "soft_cloth"),
+    ("Smooth Low-Jitter (Subtle Motion)", "smooth_low_jitter"),
+]
+
+MESH_WARP_BAKE_OPTIONS = [
+    ("Auto-Adaptive SVD (<= 0.05mm, Fast)", "adaptive_svd"),
+    ("Lossless Full-Rank (0.000mm Exact)", "lossless"),
 ]
 
 LENS_PRESETS = [
@@ -86,7 +105,7 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
 
 
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v1.0.1"
+    WINDOW_TITLE = "Maya GeoTracker v1.3.3"
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -97,6 +116,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state = state_mod.GeoTrackerState.instance()
         self._time_job_id: Optional[int] = None
         self._scene_job_id: Optional[int] = None
+        self._fps_job_id: Optional[int] = None
         self._mask_painter_dlg = None
         self._last_bs_ui_key = None
 
@@ -163,8 +183,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.tabs.addTab(self._build_masks_tab(), icons.get_icon("mask"), "2. Masks")
         self.tabs.addTab(self._build_optics_tab(), icons.get_icon("optics"), "3. Optics")
         self.tabs.addTab(self._build_facetrack_tab(), icons.get_icon("face"), "4. FaceTrack")
-        self.tabs.addTab(self._build_display_tab(), icons.get_icon("display"), "5. Display")
-        self.tabs.addTab(self._build_texture_export_tab(), icons.get_icon("export"), "6. Export")
+        self.tabs.addTab(self._build_mesh_warp_tab(), icons.get_icon("mesh"), "5. Mesh Warp")
+        self.tabs.addTab(self._build_display_tab(), icons.get_icon("display"), "6. Display")
+        self.tabs.addTab(self._build_texture_export_tab(), icons.get_icon("export"), "7. Export")
         root.addWidget(self.tabs, 1)
 
         # === Persistent Progress & Status Bar ===
@@ -385,6 +406,21 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         res_row.addWidget(self.track_res_combo, 1)
         tl.addLayout(res_row)
 
+        enh_row = QtWidgets.QHBoxLayout()
+        enh_row.setSpacing(5)
+        enh_row.addWidget(QtWidgets.QLabel("Enhance:"))
+        self.plate_enhance_combo = QtWidgets.QComboBox()
+        for label, key in PLATE_ENHANCE_OPTIONS:
+            self.plate_enhance_combo.addItem(label, key)
+        self.plate_enhance_combo.setToolTip(
+            "Internal RAM pre-processing for Optical Flow & XFeat (never alters Viewport or MediaPipe RGB):\n"
+            "- Standard: Normal grayscale + mild CLAHE.\n"
+            "- Skin Detail: Blue/Green channel mix + denoise + local micro-contrast for smooth skin.\n"
+            "- Flat Log / Low-Light: Percentile stretch + strong CLAHE."
+        )
+        enh_row.addWidget(self.plate_enhance_combo, 1)
+        tl.addLayout(enh_row)
+
         analyze_row = QtWidgets.QHBoxLayout()
         analyze_row.setSpacing(5)
         self.analyze_btn = QtWidgets.QPushButton("Pre-Cache Shot to RAM (Faster Track / Refine)")
@@ -494,6 +530,24 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         surf_row.addWidget(self.clear_excl_btn)
         surf_row.addWidget(self.excl_count_lbl)
         sl.addLayout(surf_row)
+
+        face_preset_row = QtWidgets.QHBoxLayout()
+        face_preset_row.addWidget(QtWidgets.QLabel("Face Presets:"))
+        self.mask_hair_btn = QtWidgets.QPushButton("Hair/Forehead")
+        self.mask_eyes_btn = QtWidgets.QPushButton("Eyes")
+        self.mask_mouth_btn = QtWidgets.QPushButton("Mouth/Nose")
+        self.mask_rigid_face_btn = QtWidgets.QPushButton("Auto Rigid Face")
+        self.mask_rigid_face_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        self.mask_hair_btn.setToolTip("Exclude forehead & upper scalp occluded by bangs/hair (Head / Face Mask)")
+        self.mask_eyes_btn.setToolTip("Exclude blinking eyelids & orbital sockets")
+        self.mask_mouth_btn.setToolTip("Exclude moving lips, nostrils & soft chin pad (keeps rigid upper nose bridge)")
+        self.mask_rigid_face_btn.setToolTip("Exclude Hair/Forehead + Eyes + Mouth/Nose, leaving rigid nose bridge & cheeks")
+        face_preset_row.addWidget(self.mask_hair_btn)
+        face_preset_row.addWidget(self.mask_eyes_btn)
+        face_preset_row.addWidget(self.mask_mouth_btn)
+        face_preset_row.addWidget(self.mask_rigid_face_btn)
+        sl.addLayout(face_preset_row)
+
         layout.addWidget(surf_grp)
 
         # --- 2. 2D Occlusion Mask ---
@@ -760,7 +814,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         bl.setSpacing(5)
         bs_desc = QtWidgets.QLabel(
             "Track facial expressions on top of rigid head tracking. "
-            "Use your own BlendShape rig or attach 17 Light-Stage FACS targets in 1 click."
+            "Use your own BlendShape rig or attach 50+ Light-Stage FACS targets in 1 click."
         )
         bs_desc.setWordWrap(True)
         bs_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
@@ -774,10 +828,17 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.detect_bs_btn = QtWidgets.QPushButton("Detect")
         self.auto_bs_btn = QtWidgets.QPushButton("Create Auto Face BlendShapes")
         self.auto_bs_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        self.rebuild_bs_btn = QtWidgets.QPushButton("Rebuild Full FACS")
+        self.rebuild_bs_btn.setToolTip(
+            "Replace existing BlendShape node with the full 53-target ICT Light-Stage FACS set (preserves Reshape)"
+        )
         bs_row.addWidget(self.bs_node_edit, 1)
         bs_row.addWidget(self.detect_bs_btn)
         bl.addLayout(bs_row)
-        bl.addWidget(self.auto_bs_btn)
+        bs_btn_row = QtWidgets.QHBoxLayout()
+        bs_btn_row.addWidget(self.auto_bs_btn, 1)
+        bs_btn_row.addWidget(self.rebuild_bs_btn)
+        bl.addLayout(bs_btn_row)
 
         self.bs_targets_list = QtWidgets.QListWidget()
         self.bs_targets_list.setMaximumHeight(110)
@@ -815,6 +876,22 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         opt_row.addWidget(self.face_damping_combo, 1)
         rl.addLayout(opt_row)
 
+        expr_flags_row = QtWidgets.QHBoxLayout()
+        self.face_sym_cb = QtWidgets.QCheckBox("Symmetry Coupling (3/4 View)")
+        self.face_sym_cb.setChecked(bool(getattr(self.state, "face_symmetry_coupling", True)))
+        self.face_sym_cb.setToolTip(
+            "Gently couples occluded far-side L/R expression pairs (noseSneer, browDown, cheekSquint) on 3/4 views"
+        )
+        self.face_refine_rigid_cb = QtWidgets.QCheckBox("Joint Micro-Pose Refine")
+        self.face_refine_rigid_cb.setChecked(bool(getattr(self.state, "face_refine_rigid", False)))
+        self.face_refine_rigid_cb.setToolTip(
+            "Simultaneously absorb small residual rigid head drift on non-pinned frames while solving expressions"
+        )
+        expr_flags_row.addWidget(self.face_sym_cb)
+        expr_flags_row.addWidget(self.face_refine_rigid_cb)
+        expr_flags_row.addStretch()
+        rl.addLayout(expr_flags_row)
+
         track_expr_row = QtWidgets.QHBoxLayout()
         self.track_expr_btn = QtWidgets.QPushButton("Track Expressions (Start..End)")
         self.track_expr_btn.setStyleSheet("background-color: #1f7a6e; color: white; font-weight: bold;")
@@ -834,6 +911,247 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         rl.addLayout(post_row)
         layout.addWidget(run_grp)
 
+        layout.addStretch()
+        return tab
+
+    def _build_mesh_warp_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(8)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        # --- Group 1: Brush / Soft-Selection Region Weights ---
+        reg_grp = QtWidgets.QGroupBox("1. Warp Region (Brush / Soft-Selection Weights)")
+        rl = QtWidgets.QVBoxLayout(reg_grp)
+        rl.setSpacing(5)
+
+        reg_desc = QtWidgets.QLabel(
+            "Paint or soft-select moving regions (cheeks, nose, lips, eyelids, cloth, hands). "
+            "Vertices deform directly onto footage pixel motion and bake cleanly into a native "
+            "Maya blendShape (`geoTrack_surfaceWarpBS`) evaluated AFTER `geoTrack_faceBS`."
+        )
+        reg_desc.setWordWrap(True)
+        reg_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        rl.addWidget(reg_desc)
+
+        btn_row1 = QtWidgets.QHBoxLayout()
+        self.mw_paint_btn = QtWidgets.QPushButton("Paint / Edit Brush")
+        self.mw_paint_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        self.mw_paint_btn.setMinimumHeight(26)
+        self.mw_paint_btn.setToolTip(
+            "Enter Vertex Mode with Soft-Selection & Paint Select Brush.\n"
+            "Automatically loads existing region: Shift+Drag to add, Ctrl+Drag to erase, B+Drag to resize brush."
+        )
+        self.mw_add_sel_btn = QtWidgets.QPushButton("+ Add Region")
+        self.mw_add_sel_btn.setStyleSheet("background-color: #2d6b45; color: white; font-weight: bold;")
+        self.mw_add_sel_btn.setMinimumHeight(26)
+        self.mw_add_sel_btn.setToolTip(
+            "Merge current selection into the existing warp region (max(old, new)) without losing previously painted areas"
+        )
+        self.mw_erase_sel_btn = QtWidgets.QPushButton("- Erase Region")
+        self.mw_erase_sel_btn.setStyleSheet("background-color: #8a3b2e; color: white; font-weight: bold;")
+        self.mw_erase_sel_btn.setMinimumHeight(26)
+        self.mw_erase_sel_btn.setToolTip(
+            "Subtract selected vertices from the warp region (soft-feathered erase or rigid 0.0 pin) without repainting"
+        )
+        self.mw_set_sel_btn = QtWidgets.QPushButton("Set (Replace)")
+        self.mw_set_sel_btn.setStyleSheet("background-color: #3d5466; color: white; font-weight: bold;")
+        self.mw_set_sel_btn.setMinimumHeight(26)
+        self.mw_set_sel_btn.setToolTip(
+            "Replace entire warp region with current soft-selection (or auto-feather hard vertex/edge/face selection 3 rings)"
+        )
+        btn_row1.addWidget(self.mw_paint_btn)
+        btn_row1.addWidget(self.mw_add_sel_btn)
+        btn_row1.addWidget(self.mw_erase_sel_btn)
+        btn_row1.addWidget(self.mw_set_sel_btn)
+        rl.addLayout(btn_row1)
+
+        btn_row2 = QtWidgets.QHBoxLayout()
+        self.mw_auto_face_btn = QtWidgets.QPushButton("Auto Face Skin")
+        self.mw_auto_face_btn.setToolTip(
+            "Auto-build smooth ICT-FaceKit face skin weights (hair/forehead/neck pinned at 0.0)"
+        )
+        self.mw_smooth_w_btn = QtWidgets.QPushButton("Smooth Border")
+        self.mw_smooth_w_btn.setToolTip("Apply 2-pass Laplacian feathering to smooth the warp weight boundary")
+        self.mw_preview_btn = QtWidgets.QPushButton("Preview Weights")
+        self.mw_preview_btn.setCheckable(True)
+        self.mw_preview_btn.setToolTip("Display vertex weight heatmap: Blue=0 (rigid), Yellow=0.5, Red=1.0 (full warp)")
+        self.mw_clear_btn = QtWidgets.QPushButton("Clear")
+        btn_row2.addWidget(self.mw_auto_face_btn)
+        btn_row2.addWidget(self.mw_smooth_w_btn)
+        btn_row2.addWidget(self.mw_preview_btn)
+        btn_row2.addWidget(self.mw_clear_btn)
+        rl.addLayout(btn_row2)
+
+        info_row = QtWidgets.QHBoxLayout()
+        self.mw_count_lbl = QtWidgets.QLabel("0 active verts")
+        self.mw_count_lbl.setStyleSheet("color: #7fd4ff; font-weight: bold;")
+        self.mw_node_lbl = QtWidgets.QLabel("No warp deformer")
+        self.mw_node_lbl.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        info_row.addWidget(self.mw_count_lbl)
+        info_row.addStretch()
+        info_row.addWidget(self.mw_node_lbl)
+        rl.addLayout(info_row)
+        layout.addWidget(reg_grp)
+
+        # --- Group 2: Non-Rigid Surface Warp Solver ---
+        sol_grp = QtWidgets.QGroupBox("2. Surface Mesh Warp Tracker (Zero-Slip DIS + Anchor + MP478)")
+        sl = QtWidgets.QVBoxLayout(sol_grp)
+        sl.setSpacing(6)
+
+        opt_row = QtWidgets.QHBoxLayout()
+        opt_row.addWidget(QtWidgets.QLabel("Ref Frame:"))
+        self.mw_ref_spin = QtWidgets.QSpinBox()
+        self.mw_ref_spin.setRange(-100000, 100000)
+        self.mw_ref_spin.setValue(int(getattr(self.state, "mesh_warp_ref_frame", 1)))
+        self.mw_ref_cur_btn = QtWidgets.QPushButton("Current")
+        opt_row.addWidget(self.mw_ref_spin)
+        opt_row.addWidget(self.mw_ref_cur_btn)
+        opt_row.addWidget(QtWidgets.QLabel("Stiffness:"))
+        self.mw_stiff_combo = QtWidgets.QComboBox()
+        for label, key in MESH_WARP_STIFFNESS_OPTIONS:
+            self.mw_stiff_combo.addItem(label, key)
+        opt_row.addWidget(self.mw_stiff_combo, 1)
+        sl.addLayout(opt_row)
+
+        flags_row = QtWidgets.QHBoxLayout()
+        self.mw_photo_cb = QtWidgets.QCheckBox("Photometric Patch (Mocha-Style)")
+        self.mw_photo_cb.setChecked(bool(getattr(self.state, "mesh_warp_use_photometric", True)))
+        self.mw_photo_cb.setToolTip(
+            "Direct 7x7 Inverse Compositional intensity alignment against Ref Frame (locks smooth skin, cloth & hands)"
+        )
+        self.mw_ref_anchor_cb = QtWidgets.QCheckBox("Ref Anchor")
+        self.mw_ref_anchor_cb.setChecked(bool(getattr(self.state, "mesh_warp_ref_anchor", True)))
+        self.mw_ref_anchor_cb.setToolTip(
+            "Direct LK + NCC anchor from Reference Frame prevents long-shot accumulation drift"
+        )
+        self.mw_lock_lm_cb = QtWidgets.QCheckBox("MP478 Lock")
+        self.mw_lock_lm_cb.setChecked(bool(getattr(self.state, "mesh_warp_lock_landmarks", True)))
+        self.mw_lock_lm_cb.setToolTip(
+            "Add exact MediaPipe 478 barycentric landmark constraints on ICT-FaceKit meshes"
+        )
+        flags_row.addWidget(self.mw_photo_cb)
+        flags_row.addWidget(self.mw_ref_anchor_cb)
+        flags_row.addWidget(self.mw_lock_lm_cb)
+        flags_row.addStretch()
+        sl.addLayout(flags_row)
+
+        bake_row = QtWidgets.QHBoxLayout()
+        bake_row.addWidget(QtWidgets.QLabel("Bake Mode:"))
+        self.mw_bake_combo = QtWidgets.QComboBox()
+        for label, key in MESH_WARP_BAKE_OPTIONS:
+            self.mw_bake_combo.addItem(label, key)
+        self.mw_bake_combo.setToolTip(
+            "Auto-Adaptive SVD: compact portable BlendShape (<= 0.05mm, up to 120 modes).\n"
+            "Lossless Full-Rank: exact 0.000mm self-contained BlendShape (crash-proof, full Relax/Smooth/Envelope/.abc support)."
+        )
+        bake_row.addWidget(self.mw_bake_combo, 1)
+        sl.addLayout(bake_row)
+
+        self.mw_track_btn = QtWidgets.QPushButton("Track Mesh Warp (Start..End)")
+        self.mw_track_btn.setStyleSheet("background-color: #1f7a6e; color: white; font-weight: bold;")
+        self.mw_track_btn.setMinimumHeight(32)
+        sl.addWidget(self.mw_track_btn)
+
+        post_row = QtWidgets.QHBoxLayout()
+        self.mw_relax_btn = QtWidgets.QPushButton("Relax Surface (Mesh)")
+        self.mw_relax_btn.setToolTip(
+            "Spatially relax baked warp surface across all frames (removes crinkling/pinching without re-tracking — click again for stronger smoothing)"
+        )
+        self.mw_smooth_btn = QtWidgets.QPushButton("Smooth Curves (Time)")
+        self.mw_smooth_btn.setToolTip(
+            "Temporal Savitzky-Golay smoothing on warp animation curves (reduces frame-to-frame jitter)"
+        )
+        self.mw_remove_btn = QtWidgets.QPushButton("Reset / Remove Warp")
+        post_row.addWidget(self.mw_relax_btn)
+        post_row.addWidget(self.mw_smooth_btn)
+        post_row.addWidget(self.mw_remove_btn)
+        sl.addLayout(post_row)
+
+        env_row = QtWidgets.QHBoxLayout()
+        env_row.addWidget(QtWidgets.QLabel("Warp Strength (Envelope):"))
+        self.mw_env_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.mw_env_slider.setRange(0, 100)
+        self.mw_env_slider.setValue(100)
+        self.mw_env_val_lbl = QtWidgets.QLabel("100%")
+        self.mw_env_val_lbl.setFixedWidth(38)
+        env_row.addWidget(self.mw_env_slider, 1)
+        env_row.addWidget(self.mw_env_val_lbl)
+        sl.addLayout(env_row)
+
+        layout.addWidget(sol_grp)
+
+        # --- Group 3: Warp Keyframes & Bidirectional Sculpt-and-Refine (AdjustTrack) ---
+        kf_grp = QtWidgets.QGroupBox("3. Warp Keyframes & Bidirectional Refine (AdjustTrack)")
+        kl = QtWidgets.QVBoxLayout(kf_grp)
+        kl.setSpacing(5)
+
+        kf_desc = QtWidgets.QLabel(
+            "Use Grab / Smooth / Relax Brush (or Move Tool) on slipping frames, click 'Mark Warp Key', "
+            "then run 'Refine Between Warp Keys (AdjustTrack)' to smoothly blend your fixes "
+            "across the full shot without shifting other frames."
+        )
+        kf_desc.setWordWrap(True)
+        kf_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        kl.addWidget(kf_desc)
+
+        sculpt_row = QtWidgets.QHBoxLayout()
+        self.mw_grab_brush_btn = QtWidgets.QPushButton("Grab Brush")
+        self.mw_grab_brush_btn.setStyleSheet("background-color: #2f5d80; color: white; font-weight: bold;")
+        self.mw_grab_brush_btn.setToolTip(
+            "Maya Grab Sculpt Brush — smoothly drag mouth corners, cheeks & eyelids\n"
+            "(B+Drag resize, M+Drag strength, Shift+Drag smooth, Mirror OFF)"
+        )
+        self.mw_smooth_brush_btn = QtWidgets.QPushButton("Smooth Brush")
+        self.mw_smooth_brush_btn.setStyleSheet("background-color: #2d6b66; color: white;")
+        self.mw_smooth_brush_btn.setToolTip(
+            "Maya Smooth Sculpt Brush — gently smooth local surface crinkles on current frame"
+        )
+        self.mw_relax_brush_btn = QtWidgets.QPushButton("Relax Brush")
+        self.mw_relax_brush_btn.setStyleSheet("background-color: #46586e; color: white;")
+        self.mw_relax_brush_btn.setToolTip(
+            "Maya Relax Sculpt Brush — relax stretched mesh topology while preserving silhouette"
+        )
+        self.mw_exit_brush_btn = QtWidgets.QPushButton("Exit Brush")
+        self.mw_exit_brush_btn.setToolTip("Return to Maya Object Select Tool")
+        sculpt_row.addWidget(self.mw_grab_brush_btn)
+        sculpt_row.addWidget(self.mw_smooth_brush_btn)
+        sculpt_row.addWidget(self.mw_relax_brush_btn)
+        sculpt_row.addWidget(self.mw_exit_brush_btn)
+        kl.addLayout(sculpt_row)
+
+        kf_btn_row = QtWidgets.QHBoxLayout()
+        self.mw_mark_key_btn = QtWidgets.QPushButton("Mark Warp Key")
+        self.mw_mark_key_btn.setStyleSheet("background-color: #9e7314; color: white; font-weight: bold;")
+        self.mw_del_key_btn = QtWidgets.QPushButton("Del Key")
+        self.mw_clear_keys_btn = QtWidgets.QPushButton("Clear Keys")
+        kf_btn_row.addWidget(self.mw_mark_key_btn)
+        kf_btn_row.addWidget(self.mw_del_key_btn)
+        kf_btn_row.addWidget(self.mw_clear_keys_btn)
+        kl.addLayout(kf_btn_row)
+
+        wk_bar_row = QtWidgets.QHBoxLayout()
+        wk_bar_row.addWidget(QtWidgets.QLabel("Warp Keys:"))
+        self.mw_keys_scroll = QtWidgets.QScrollArea()
+        self.mw_keys_scroll.setWidgetResizable(True)
+        self.mw_keys_scroll.setFixedHeight(28)
+        self.mw_keys_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.mw_keys_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.mw_keys_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.mw_keys_container = QtWidgets.QWidget()
+        self.mw_keys_layout = QtWidgets.QHBoxLayout(self.mw_keys_container)
+        self.mw_keys_layout.setContentsMargins(0, 0, 0, 0)
+        self.mw_keys_layout.setSpacing(4)
+        self.mw_keys_scroll.setWidget(self.mw_keys_container)
+        wk_bar_row.addWidget(self.mw_keys_scroll, 1)
+        kl.addLayout(wk_bar_row)
+
+        self.mw_refine_keys_btn = QtWidgets.QPushButton("Refine Between Warp Keys (Bidirectional)")
+        self.mw_refine_keys_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
+        self.mw_refine_keys_btn.setMinimumHeight(28)
+        kl.addWidget(self.mw_refine_keys_btn)
+
+        layout.addWidget(kf_grp)
         layout.addStretch()
         return tab
 
@@ -1027,6 +1345,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.excl_faces_btn.clicked.connect(self._on_exclude_selected_faces)
         self.sel_excl_btn.clicked.connect(self._on_select_excluded_faces)
         self.clear_excl_btn.clicked.connect(self._on_clear_excluded_faces)
+        self.mask_hair_btn.clicked.connect(lambda: self._on_apply_face_mask_preset("hair_forehead"))
+        self.mask_eyes_btn.clicked.connect(lambda: self._on_apply_face_mask_preset("eyes"))
+        self.mask_mouth_btn.clicked.connect(lambda: self._on_apply_face_mask_preset("mouth_nose"))
+        self.mask_rigid_face_btn.clicked.connect(lambda: self._on_apply_face_mask_preset("rigid_face"))
         self.paint_mask2d_btn.clicked.connect(self._on_paint_mask_2d)
         self.seq_mask2d_cb.toggled.connect(self._on_seq_mask_2d_toggled)
         self.load_mask2d_btn.clicked.connect(self._on_load_mask_2d)
@@ -1038,6 +1360,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.sync_range_btn.clicked.connect(self._sync_timeline_range)
         self.track_engine_combo.currentIndexChanged.connect(self._on_track_engine_changed)
         self.track_res_combo.currentIndexChanged.connect(self._on_track_res_changed)
+        self.plate_enhance_combo.currentIndexChanged.connect(self._on_plate_enhance_changed)
         self.track_zoom_cb.toggled.connect(self._on_track_zoom_toggled)
         self.lens_preset_combo.currentIndexChanged.connect(self._on_lens_preset_changed)
         self.k1_spin.valueChanged.connect(self._on_lens_changed)
@@ -1059,6 +1382,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         self.detect_bs_btn.clicked.connect(self._on_detect_blendshapes)
         self.auto_bs_btn.clicked.connect(self._on_create_auto_blendshapes)
+        self.rebuild_bs_btn.clicked.connect(self._on_rebuild_auto_blendshapes)
+        self.face_sym_cb.toggled.connect(self._on_face_sym_toggled)
+        self.face_refine_rigid_cb.toggled.connect(self._on_face_refine_rigid_toggled)
         self.bs_targets_list.itemChanged.connect(self._on_bs_target_item_changed)
         self.bs_all_btn.clicked.connect(lambda: self._set_all_bs_targets(True))
         self.bs_none_btn.clicked.connect(lambda: self._set_all_bs_targets(False))
@@ -1068,6 +1394,35 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.track_both_btn.clicked.connect(self._on_track_rigid_and_expressions)
         self.smooth_expr_btn.clicked.connect(self._on_smooth_expressions)
         self.reset_expr_btn.clicked.connect(self._on_reset_expressions)
+
+        self.mw_paint_btn.clicked.connect(self._on_mw_paint_brush)
+        self.mw_add_sel_btn.clicked.connect(self._on_mw_add_selection)
+        self.mw_erase_sel_btn.clicked.connect(self._on_mw_erase_selection)
+        self.mw_set_sel_btn.clicked.connect(self._on_mw_capture_selection)
+        self.mw_auto_face_btn.clicked.connect(self._on_mw_auto_face_skin)
+        self.mw_smooth_w_btn.clicked.connect(self._on_mw_smooth_weights)
+        self.mw_preview_btn.toggled.connect(self._on_mw_preview_weights)
+        self.mw_clear_btn.clicked.connect(self._on_mw_clear_weights)
+        self.mw_ref_spin.valueChanged.connect(self._on_mw_ref_changed)
+        self.mw_ref_cur_btn.clicked.connect(self._on_mw_set_ref_current)
+        self.mw_stiff_combo.currentIndexChanged.connect(self._on_mw_stiffness_changed)
+        self.mw_photo_cb.toggled.connect(self._on_mw_photo_toggled)
+        self.mw_bake_combo.currentIndexChanged.connect(self._on_mw_bake_mode_changed)
+        self.mw_ref_anchor_cb.toggled.connect(self._on_mw_ref_anchor_toggled)
+        self.mw_lock_lm_cb.toggled.connect(self._on_mw_lock_lm_toggled)
+        self.mw_track_btn.clicked.connect(self._on_mw_track_warp)
+        self.mw_relax_btn.clicked.connect(self._on_mw_relax_warp)
+        self.mw_smooth_btn.clicked.connect(self._on_mw_smooth_warp)
+        self.mw_remove_btn.clicked.connect(self._on_mw_remove_warp)
+        self.mw_env_slider.valueChanged.connect(self._on_mw_envelope_changed)
+        self.mw_grab_brush_btn.clicked.connect(lambda: self._on_mw_sculpt_brush("Grab"))
+        self.mw_smooth_brush_btn.clicked.connect(lambda: self._on_mw_sculpt_brush("Smooth"))
+        self.mw_relax_brush_btn.clicked.connect(lambda: self._on_mw_sculpt_brush("Relax"))
+        self.mw_exit_brush_btn.clicked.connect(self._on_mw_exit_sculpt_brush)
+        self.mw_mark_key_btn.clicked.connect(self._on_mw_mark_key)
+        self.mw_del_key_btn.clicked.connect(self._on_mw_del_key)
+        self.mw_clear_keys_btn.clicked.connect(self._on_mw_clear_keys)
+        self.mw_refine_keys_btn.clicked.connect(self._on_mw_refine_keys)
 
         self.track_back_btn.clicked.connect(self._on_track_backward)
         self.step_back_btn.clicked.connect(lambda: self._on_track_step(-1))
@@ -1106,19 +1461,29 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             )
         except Exception:
             self._scene_job_id = None
+        try:
+            self._fps_job_id = cmds.scriptJob(
+                event=["timeUnitChanged", self._on_time_unit_changed],
+                protected=True,
+            )
+        except Exception:
+            self._fps_job_id = None
+
+    def _on_time_unit_changed(self):
+        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
 
     def _init_scene_fps(self):
-        cur_unit = camera_utils.get_maya_fps_unit()
-        if not self.state.pins and cur_unit == "film":
-            camera_utils.set_maya_fps_safe(camera_utils.DEFAULT_FPS_UNIT)
-            cur_unit = camera_utils.DEFAULT_FPS_UNIT
-        self._select_fps_unit_in_combo(cur_unit)
+        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
 
     def _select_fps_unit_in_combo(self, unit_name: str):
+        u = str(unit_name or "").strip()
+        if not u:
+            return
         self.fps_combo.blockSignals(True)
-        idx = self.fps_combo.findData(unit_name)
+        idx = self.fps_combo.findData(u)
         if idx < 0:
-            idx = self.fps_combo.findData(camera_utils.DEFAULT_FPS_UNIT)
+            self.fps_combo.addItem(camera_utils.format_fps_unit_label(u), u)
+            idx = self.fps_combo.findData(u)
         if idx >= 0:
             self.fps_combo.setCurrentIndex(idx)
         self.fps_combo.blockSignals(False)
@@ -1127,6 +1492,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         unit = self.fps_combo.itemData(idx)
         label = self.fps_combo.itemText(idx)
         if unit and camera_utils.set_maya_fps_safe(unit):
+            self._sync_timeline_range()
             self.state.last_status = f"Scene FPS set to {label} (keyframes kept at exact integer frames)."
             self.state.notify()
 
@@ -1770,6 +2136,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = f"Track Resolution set to: {self.track_res_combo.itemText(idx)}."
         self.state.notify()
 
+    def _on_plate_enhance_changed(self, idx: int):
+        mode = str(self.plate_enhance_combo.itemData(idx) or "standard")
+        self.state.track_plate_enhance = mode
+        tracker.clear_analysis_cache()
+        self.state.save_to_scene()
+        self.state.last_status = f"Plate Enhance set to: {self.plate_enhance_combo.itemText(idx)}."
+        self.state.notify()
+
     def _on_track_zoom_toggled(self, checked: bool):
         self.state.track_focal_length = bool(checked)
         self.state.save_to_scene()
@@ -2063,6 +2437,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._last_bs_ui_key = None
         self.state.notify()
 
+    def _on_apply_face_mask_preset(self, preset_key: str):
+        replace = (preset_key == "rigid_face")
+        _ok, msg, _cnt = face_tracker.apply_face_mask_preset(
+            self.state.mesh_transform, preset_key, replace=replace
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
     def _on_create_auto_blendshapes(self):
         ok, msg, _targets = face_tracker.create_auto_face_blendshapes(self.state.mesh_transform)
         self._last_bs_ui_key = None
@@ -2070,6 +2453,28 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.notify()
         if ok:
             self._refresh_viewport()
+
+    def _on_rebuild_auto_blendshapes(self):
+        ok, msg, _targets = face_tracker.create_auto_face_blendshapes(
+            self.state.mesh_transform, replace_existing=True
+        )
+        self._last_bs_ui_key = None
+        self.state.last_status = msg
+        self.state.notify()
+        if ok:
+            self._refresh_viewport()
+
+    def _on_face_sym_toggled(self, checked: bool):
+        self.state.face_symmetry_coupling = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Symmetry Coupling (3/4 View) " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
+
+    def _on_face_refine_rigid_toggled(self, checked: bool):
+        self.state.face_refine_rigid = bool(checked)
+        self.state.save_to_scene()
+        self.state.last_status = "Joint Micro-Pose Refine " + ("ENABLED." if checked else "disabled.")
+        self.status_label.setText(self.state.last_status)
 
     def _selected_bs_targets(self) -> List[str]:
         selected = []
@@ -2134,25 +2539,40 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.status_label.setText(msg)
             QtWidgets.QApplication.processEvents()
 
-        if include_rigid:
-            ok_r, msg_r = tracker.track_range(start_f, end_f, progress_cb=on_progress)
-            if not ok_r or self.state.cancel_tracking:
-                self.stop_track_btn.setEnabled(False)
-                self.track_progress.setVisible(False)
-                self.state.last_status = msg_r
-                self.state.notify()
-                return
+        sym_cpl = bool(getattr(self.state, "face_symmetry_coupling", True))
+        if include_rigid and face_reshape.is_reshapable_mesh(self.state.mesh_transform):
+            _ok, msg = face_tracker.track_face_joint_range(
+                start_f,
+                end_f,
+                target_names=targets,
+                smoothness=sm_w,
+                neutral_reg=nu_w,
+                symmetry_coupling=sym_cpl,
+                progress_cb=on_progress,
+            )
+        else:
+            if include_rigid:
+                ok_r, msg_r = tracker.track_range(start_f, end_f, progress_cb=on_progress)
+                if not ok_r or self.state.cancel_tracking:
+                    self.stop_track_btn.setEnabled(False)
+                    self.track_progress.setVisible(False)
+                    self.state.last_status = msg_r
+                    self.state.notify()
+                    return
 
-        self.track_progress.setVisible(True)
-        self.stop_track_btn.setEnabled(True)
-        _ok, msg = face_tracker.track_blendshapes_range(
-            start_f,
-            end_f,
-            target_names=targets,
-            smoothness=sm_w,
-            neutral_reg=nu_w,
-            progress_cb=on_progress,
-        )
+            self.track_progress.setVisible(True)
+            self.stop_track_btn.setEnabled(True)
+            ref_rig = bool(getattr(self.state, "face_refine_rigid", False) or include_rigid)
+            _ok, msg = face_tracker.track_blendshapes_range(
+                start_f,
+                end_f,
+                target_names=targets,
+                smoothness=sm_w,
+                neutral_reg=nu_w,
+                symmetry_coupling=sym_cpl,
+                refine_rigid=ref_rig,
+                progress_cb=on_progress,
+            )
         self.stop_track_btn.setEnabled(False)
         self.track_progress.setVisible(False)
         self.state.last_status = msg
@@ -2178,6 +2598,325 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
+
+    # ------------------------------------------------------------------
+    # Mesh Warp (Tab 5) Handlers
+    # ------------------------------------------------------------------
+
+    def _on_mw_paint_brush(self):
+        _ok, msg = mesh_warp.launch_paint_brush(self.state.mesh_transform, load_existing=True)
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_mw_add_selection(self):
+        ok, msg, _cnt = mesh_warp.capture_soft_selection_weights(
+            self.state.mesh_transform, feather_rings=3, mode="add"
+        )
+        if ok and self.mw_preview_btn.isChecked():
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, True)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_erase_selection(self):
+        ok, msg, _cnt = mesh_warp.capture_soft_selection_weights(
+            self.state.mesh_transform, feather_rings=0, mode="subtract"
+        )
+        if ok and self.mw_preview_btn.isChecked():
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, True)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_capture_selection(self):
+        ok, msg, _cnt = mesh_warp.capture_soft_selection_weights(
+            self.state.mesh_transform, feather_rings=3, mode="replace"
+        )
+        if ok and self.mw_preview_btn.isChecked():
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, True)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_auto_face_skin(self):
+        ok, msg, _cnt = mesh_warp.build_auto_face_skin_weights(self.state.mesh_transform)
+        if ok and self.mw_preview_btn.isChecked():
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, True)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_smooth_weights(self):
+        ok, msg, _cnt = mesh_warp.smooth_warp_weights(self.state.mesh_transform, iterations=2)
+        if ok and self.mw_preview_btn.isChecked():
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, True)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_preview_weights(self, checked: bool):
+        _ok, msg = mesh_warp.toggle_weight_preview(self.state.mesh_transform, checked)
+        self.state.last_status = msg
+        self.status_label.setText(msg)
+        self._refresh_viewport()
+
+    def _on_mw_clear_weights(self):
+        self.state.mesh_warp_weights = {}
+        self.state.save_to_scene()
+        if self.mw_preview_btn.isChecked():
+            self.mw_preview_btn.blockSignals(True)
+            self.mw_preview_btn.setChecked(False)
+            self.mw_preview_btn.blockSignals(False)
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, False)
+        self.state.last_status = "Cleared Surface Mesh Warp vertex weights."
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_ref_changed(self, val: int):
+        self.state.mesh_warp_ref_frame = int(val)
+        self.state.save_to_scene()
+
+    def _on_mw_set_ref_current(self):
+        cur_f = self.state.current_frame()
+        self.mw_ref_spin.setValue(cur_f)
+        self.state.mesh_warp_ref_frame = cur_f
+        self.state.save_to_scene()
+        self.state.last_status = f"Set Surface Mesh Warp Reference Frame to F{cur_f}."
+        self.state.notify()
+
+    def _on_mw_stiffness_changed(self, idx: int):
+        key = str(self.mw_stiff_combo.itemData(idx) or "absolute_lock")
+        self.state.mesh_warp_stiffness = key
+        self.state.save_to_scene()
+
+    def _on_mw_ref_anchor_toggled(self, checked: bool):
+        self.state.mesh_warp_ref_anchor = bool(checked)
+        self.state.save_to_scene()
+
+    def _on_mw_photo_toggled(self, checked: bool):
+        self.state.mesh_warp_use_photometric = bool(checked)
+        self.state.save_to_scene()
+
+    def _on_mw_bake_mode_changed(self, idx: int):
+        key = str(self.mw_bake_combo.itemData(idx) or "adaptive_svd")
+        self.state.mesh_warp_bake_mode = key
+        self.state.save_to_scene()
+
+    def _on_mw_sculpt_brush(self, mode: str):
+        _ok, msg = mesh_warp.launch_sculpt_brush(self.state.mesh_transform, mode=mode)
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_mw_exit_sculpt_brush(self):
+        _ok, msg = mesh_warp.exit_sculpt_brush()
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_mw_mark_key(self):
+        _ok, msg, _cnt = mesh_warp.mark_warp_keyframe(self.state.mesh_transform)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_del_key(self):
+        _ok, msg = mesh_warp.delete_warp_keyframe(self.state.mesh_transform)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_clear_keys(self):
+        _ok, msg = mesh_warp.clear_warp_keyframes()
+        self.state.last_status = msg
+        self.state.notify()
+
+    def _on_mw_refine_keys(self):
+        if self.mw_preview_btn.isChecked():
+            self.mw_preview_btn.blockSignals(True)
+            self.mw_preview_btn.setChecked(False)
+            self.mw_preview_btn.blockSignals(False)
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, False)
+
+        self.track_progress.setVisible(True)
+        self.track_progress.setValue(0)
+        self.stop_track_btn.setEnabled(True)
+
+        def on_progress(step_idx: int, total: int, msg: str):
+            pct = int(round(100.0 * step_idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        try:
+            _ok, msg = mesh_warp.refine_warp_between_keyframes(
+                stiffness=str(self.mw_stiff_combo.currentData() or "absolute_lock"),
+                use_ref_anchor=self.mw_ref_anchor_cb.isChecked(),
+                use_photometric=self.mw_photo_cb.isChecked(),
+                use_face_landmarks=self.mw_lock_lm_cb.isChecked(),
+                bake_mode=str(self.mw_bake_combo.currentData() or "adaptive_svd"),
+                progress_cb=on_progress,
+                start_frame=self.start_frame_spin.value(),
+                end_frame=self.end_frame_spin.value(),
+            )
+        except Exception as exc:
+            msg = f"Bidirectional Warp Refine error: {exc}"
+        finally:
+            self.stop_track_btn.setEnabled(False)
+            self.track_progress.setVisible(False)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_lock_lm_toggled(self, checked: bool):
+        self.state.mesh_warp_lock_landmarks = bool(checked)
+        self.state.save_to_scene()
+
+    def _on_mw_track_warp(self):
+        start_f = self.start_frame_spin.value()
+        end_f = self.end_frame_spin.value()
+        if end_f == start_f:
+            self.state.last_status = "Set a multi-frame Start/End range first."
+            self.state.notify()
+            return
+
+        if self.mw_preview_btn.isChecked():
+            self.mw_preview_btn.blockSignals(True)
+            self.mw_preview_btn.setChecked(False)
+            self.mw_preview_btn.blockSignals(False)
+            mesh_warp.toggle_weight_preview(self.state.mesh_transform, False)
+
+        self.track_progress.setVisible(True)
+        self.track_progress.setValue(0)
+        self.stop_track_btn.setEnabled(True)
+
+        def on_progress(step_idx: int, total: int, msg: str):
+            pct = int(round(100.0 * step_idx / max(1, total)))
+            self.track_progress.setValue(pct)
+            self.status_label.setText(msg)
+            QtWidgets.QApplication.processEvents()
+
+        try:
+            _ok, msg = mesh_warp.track_mesh_warp_range(
+                start_frame=start_f,
+                end_frame=end_f,
+                ref_frame=self.mw_ref_spin.value(),
+                stiffness=str(self.mw_stiff_combo.currentData() or "absolute_lock"),
+                use_ref_anchor=self.mw_ref_anchor_cb.isChecked(),
+                use_photometric=self.mw_photo_cb.isChecked(),
+                use_face_landmarks=self.mw_lock_lm_cb.isChecked(),
+                bake_mode=str(self.mw_bake_combo.currentData() or "adaptive_svd"),
+                progress_cb=on_progress,
+            )
+        except Exception as exc:
+            msg = f"Surface Mesh Warp error: {exc}"
+        finally:
+            self.stop_track_btn.setEnabled(False)
+            self.track_progress.setVisible(False)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_relax_warp(self):
+        _ok, msg = mesh_warp.relax_surface_warp(
+            self.state.mesh_transform,
+            iterations=3,
+            strength=0.45,
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_smooth_warp(self):
+        _ok, msg = mesh_warp.smooth_surface_warp(
+            self.state.mesh_transform,
+            self.start_frame_spin.value(),
+            self.end_frame_spin.value(),
+            window=self.smooth_win_spin.value(),
+        )
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_remove_warp(self):
+        _ok, msg = mesh_warp.remove_surface_warp(self.state.mesh_transform)
+        self.state.last_status = msg
+        self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_envelope_changed(self, val: int):
+        self.mw_env_val_lbl.setText(f"{val}%")
+        _ok, msg = mesh_warp.set_warp_envelope(self.state.mesh_transform, val / 100.0)
+        self.status_label.setText(msg)
+        self._refresh_viewport()
+
+    def _refresh_mesh_warp_ui(self):
+        w_dict = getattr(self.state, "mesh_warp_weights", {}) or {}
+        self.mw_count_lbl.setText(f"{len(w_dict)} active verts")
+        can_rs = face_reshape.is_reshapable_mesh(self.state.mesh_transform)
+        self.mw_auto_face_btn.setEnabled(can_rs)
+
+        mw_label = mesh_warp.get_warp_node_label(self.state.mesh_transform)
+        if mw_label:
+            self.mw_node_lbl.setText(f"Active: {mw_label}")
+            env_pct = int(round(mesh_warp.get_warp_envelope(self.state.mesh_transform) * 100.0))
+            self.mw_env_slider.blockSignals(True)
+            self.mw_env_slider.setValue(env_pct)
+            self.mw_env_slider.blockSignals(False)
+            self.mw_env_val_lbl.setText(f"{env_pct}%")
+        else:
+            self.mw_node_lbl.setText("No warp deformer")
+
+        self.mw_photo_cb.blockSignals(True)
+        self.mw_photo_cb.setChecked(bool(getattr(self.state, "mesh_warp_use_photometric", True)))
+        self.mw_photo_cb.blockSignals(False)
+
+        self.mw_bake_combo.blockSignals(True)
+        bk_idx = self.mw_bake_combo.findData(str(getattr(self.state, "mesh_warp_bake_mode", "adaptive_svd")))
+        if bk_idx >= 0:
+            self.mw_bake_combo.setCurrentIndex(bk_idx)
+        self.mw_bake_combo.blockSignals(False)
+
+        # Warp Keyframes pill bar
+        cur_f = self.state.current_frame()
+        w_keys = mesh_warp.get_warp_keyframes()
+        while self.mw_keys_layout.count():
+            child = self.mw_keys_layout.takeAt(0)
+            if child.widget() is not None:
+                child.widget().deleteLater()
+        if w_keys:
+            for wf in w_keys:
+                btn = QtWidgets.QPushButton(f"F{wf}")
+                btn.setFixedHeight(20)
+                btn.setMinimumWidth(36)
+                if wf == cur_f:
+                    btn.setStyleSheet("background-color: #d4a017; color: #111111; font-weight: bold; padding: 0 5px;")
+                else:
+                    btn.setStyleSheet("background-color: #2e6b3e; color: white; padding: 0 5px;")
+                btn.clicked.connect(lambda _=False, f_num=wf: cmds.currentTime(f_num, edit=True))
+                self.mw_keys_layout.addWidget(btn)
+            self.mw_keys_layout.addStretch()
+        else:
+            empty_lbl = QtWidgets.QLabel("None (sculpt mesh & click 'Mark Warp Key')")
+            empty_lbl.setStyleSheet("color: #888888; font-size: 11px;")
+            self.mw_keys_layout.addWidget(empty_lbl)
+            self.mw_keys_layout.addStretch()
+
+        self.mw_ref_spin.blockSignals(True)
+        self.mw_ref_spin.setValue(int(getattr(self.state, "mesh_warp_ref_frame", 1)))
+        self.mw_ref_spin.blockSignals(False)
+
+        self.mw_stiff_combo.blockSignals(True)
+        st_idx = self.mw_stiff_combo.findData(str(getattr(self.state, "mesh_warp_stiffness", "absolute_lock")))
+        if st_idx >= 0:
+            self.mw_stiff_combo.setCurrentIndex(st_idx)
+        self.mw_stiff_combo.blockSignals(False)
+
+        self.mw_ref_anchor_cb.blockSignals(True)
+        self.mw_ref_anchor_cb.setChecked(bool(getattr(self.state, "mesh_warp_ref_anchor", True)))
+        self.mw_ref_anchor_cb.blockSignals(False)
+
+        self.mw_lock_lm_cb.blockSignals(True)
+        self.mw_lock_lm_cb.setChecked(bool(getattr(self.state, "mesh_warp_lock_landmarks", True)))
+        self.mw_lock_lm_cb.blockSignals(False)
 
     def _refresh_blendshape_ui(self):
         bs = self.state.blendshape_node
@@ -2226,6 +2965,16 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.reshape_rigidity_combo.blockSignals(False)
 
         can_rs = face_reshape.is_reshapable_mesh(self.state.mesh_transform)
+        self.mask_hair_btn.setEnabled(can_rs)
+        self.mask_eyes_btn.setEnabled(can_rs)
+        self.mask_mouth_btn.setEnabled(can_rs)
+        self.mask_rigid_face_btn.setEnabled(can_rs)
+        self.face_sym_cb.blockSignals(True)
+        self.face_sym_cb.setChecked(bool(getattr(self.state, "face_symmetry_coupling", True)))
+        self.face_sym_cb.blockSignals(False)
+        self.face_refine_rigid_cb.blockSignals(True)
+        self.face_refine_rigid_cb.setChecked(bool(getattr(self.state, "face_refine_rigid", False)))
+        self.face_refine_rigid_cb.blockSignals(False)
         self.auto_reshape_cur_btn.setEnabled(can_rs)
         self.auto_reshape_multi_btn.setEnabled(can_rs)
         self.reshape_face_btn.setEnabled(can_rs)
@@ -2264,6 +3013,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             pass
 
     def _refresh_ui(self):
+        self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self.mesh_edit.setText(self.state.mesh_transform)
 
         self.mode_obj_rb.blockSignals(True)
@@ -2307,6 +3057,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.track_res_combo.setCurrentIndex(res_idx)
         self.track_res_combo.blockSignals(False)
 
+        self.plate_enhance_combo.blockSignals(True)
+        enh_idx = self.plate_enhance_combo.findData(str(getattr(self.state, "track_plate_enhance", "standard")))
+        if enh_idx >= 0:
+            self.plate_enhance_combo.setCurrentIndex(enh_idx)
+        self.plate_enhance_combo.blockSignals(False)
+
         self.ae_scale_combo.blockSignals(True)
         ae_idx = self.ae_scale_combo.findData(float(self.state.ae_export_scale))
         if ae_idx >= 0:
@@ -2314,6 +3070,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.ae_scale_combo.blockSignals(False)
 
         self._refresh_blendshape_ui()
+        self._refresh_mesh_warp_ui()
 
         self.track_zoom_cb.blockSignals(True)
         self.track_zoom_cb.setChecked(self.state.track_focal_length)
@@ -2422,7 +3179,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def closeEvent(self, event):
         self.state.remove_listener(self._refresh_ui)
-        for job_attr in ("_time_job_id", "_scene_job_id"):
+        for job_attr in ("_time_job_id", "_scene_job_id", "_fps_job_id"):
             jid = getattr(self, job_attr, None)
             if jid is not None and cmds.scriptJob(exists=jid):
                 try:

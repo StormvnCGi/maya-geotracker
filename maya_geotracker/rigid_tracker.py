@@ -740,8 +740,8 @@ def _refine_pose_joint_lm(
     w_sil: Optional[np.ndarray] = None,
     sil_scale: float = 1.0,
     estimate_focal_step: bool = False,
-    reg_rot: float = 0.25,
-    reg_z: float = 0.15,
+    reg_rot: float = 1.2,
+    reg_z: float = 0.35,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Solve 6-DoF pose jointly across 2D features, Keyframe Anchors, and 1D contour normals."""
     rp = rvec_prev.reshape(3)
