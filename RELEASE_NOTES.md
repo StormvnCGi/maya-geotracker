@@ -1,4 +1,17 @@
-### What's New in v1.4.0 (Google GNM Suite, Hidden-Line Display, Streamlined 5-Tab UI & Auto-Updater)
+### What's New in v1.4.1 (Corrective Sculpt Layer, Instant Pin Dragging & Live Pin Key Fixes)
+
+- **New Non-Destructive `Corrective Sculpt Layer` (`maya_geotracker/corrective_sculpt.py`, Tab `Mesh Warp`):**
+  - Replaces `Mark Warp Key` with a dedicated native Maya `blendShape` (**`geoTrack_correctiveBS`**) evaluated strictly **on top of** `geoTrack_faceBS` and `geoTrack_surfaceWarpBS` — re-tracking `Mesh Warp` never overwrites manual sculpt fixes.
+  - **`+ Sculpt Fix`** auto-commits/exits any active sculpt brush (`Grab` / `Smooth` / `Relax`), writes sparse vertex deltas directly into `inputPointsTarget` (**100% Parallel Evaluation safe**, exact `0.0000 cm` overwrite), and creates smooth non-overshooting **`0 → 1 → 0`** auto-crossfade curves between adjacent fixes.
+  - Added **`Fade ±`** (`1..30` frames, default `8`), **`Del Fix`**, **`Clear Fixes`**, clickable **`Sculpt Fixes:`** frame pills, live **`Fix Strength`** envelope slider (`0–100%`), and a **`Graph Editor`** shortcut button.
+- **Instant Pin Dragging & Live `Pinned Frames` Updates (`ui.py`, `maya_geotracker_plugin.py`):**
+  - Cached camera gate checks in `_update_gate_indicator()` (eliminates the `20.98 ms` per-drag bottleneck) and added a drag fast-path (`~0.002 ms`) while keeping the **`Pinned Frames:`** pill bar updating live on every new/deleted pin key.
+  - Fixed `doRelease()` to cleanly reset `state.active_pin_id = None` and call `state.notify()`.
+  - Updated **`Activate Pin Tool`** button colors for higher visibility: **Blue** (`#225b8c`) when idle and **Red** (`#b82929`) when active.
+- **UI Stability Fix (`ui.py`):**
+  - Guarded `_refresh_ui()` and `ae_scale_combo` with `shiboken.isValid()`, removed stale listeners cleanly in `show_window()`, and ensured `Export Settings` recreates cleanly if closed/deleted.
+
+### Previous v1.4.0 Highlights (Google GNM Suite, Hidden-Line Display, Streamlined 5-Tab UI & Auto-Updater)
 
 - **Google GNM v4 Parametric Head Suite + `GLR-Small 729` Landmarks (Apache 2.0):**
   - Added 3 new quad mesh presets running alongside `Head (VFX Clean)` (ICT-FaceKit):

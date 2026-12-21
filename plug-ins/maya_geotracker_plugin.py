@@ -363,6 +363,7 @@ class GeoTrackerPinContext(omui2.MPxContext):
             ray_x, ray_y = camera_utils.vp_to_ray(vp_x, vp_y, K, height)
             pin = state.add_pin(local_pos, ray_x, ray_y, record_undo=False)
             self._dragging_pin_id = pin.pin_id
+            state.active_pin_id = pin.pin_id
             state.last_status = f"Placed Pin P{pin.pin_id}. Drag to align with footage."
             state.notify()
             view.refresh(False, True)
@@ -406,9 +407,15 @@ class GeoTrackerPinContext(omui2.MPxContext):
                 pnp_solver.solve_current_state()
             state.save_to_scene()
             self._dragging_pin_id = None
+            state.active_pin_id = None
+            state.notify()
             omui2.M3dView.active3dView().refresh(False, True)
         except Exception as exc:
             self._dragging_pin_id = None
+            try:
+                _get_state().active_pin_id = None
+            except Exception:
+                pass
             om2.MGlobal.displayError(f"GeoTracker doRelease error: {exc}")
 
     def doPtrMoved(self, event, drawMgr, context):
@@ -444,7 +451,7 @@ class GeoTrackerPinContextCmd(omui2.MPxContextCommand):
 # ---------------------------------------------------------------------------
 
 def initializePlugin(plugin_obj):
-    plugin = om2.MFnPlugin(plugin_obj, "MayaGeoTracker", "1.4.0", "Any")
+    plugin = om2.MFnPlugin(plugin_obj, "MayaGeoTracker", "1.4.1", "Any")
 
     plugin.registerNode(
         OVERLAY_NODE_NAME,

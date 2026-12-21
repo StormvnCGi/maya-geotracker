@@ -10,7 +10,7 @@ import zipfile
 from typing import Any, Callable, Dict, Optional, Tuple
 
 
-CURRENT_VERSION = "1.4.0"
+CURRENT_VERSION = "1.4.1"
 REPO_OWNER = "StormvnCGi"
 REPO_NAME = "maya-geotracker"
 REPO_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}"

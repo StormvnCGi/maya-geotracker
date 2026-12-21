@@ -31,6 +31,7 @@ from maya_geotracker import (
     face_tracker,
     face_reshape,
     mesh_warp,
+    corrective_sculpt,
     icons,
     updater,
 )
@@ -382,9 +383,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.toggle_tool_btn.setCheckable(True)
         self.toggle_tool_btn.setMinimumHeight(32)
         self.toggle_tool_btn.setStyleSheet(
-            "QPushButton { background-color: #245e78; color: #ffffff; font-weight: bold; border: 1px solid #3c8db3; border-radius: 3px; }"
-            "QPushButton:hover { background-color: #2d7494; }"
-            "QPushButton:pressed { background-color: #1b485c; }"
+            "QPushButton { background-color: #225b8c; color: #ffffff; font-weight: bold; border: 1px solid #4a8fc4; border-radius: 3px; }"
+            "QPushButton:hover { background-color: #2a6da6; }"
+            "QPushButton:pressed { background-color: #19456b; }"
         )
         pl.addWidget(self.toggle_tool_btn)
 
@@ -1182,15 +1183,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         layout.addWidget(sol_grp)
 
-        # --- Group 3: Warp Keyframes & Bidirectional Sculpt-and-Refine (AdjustTrack) ---
-        kf_grp = QtWidgets.QGroupBox("3. Warp Keyframes & Bidirectional Refine (AdjustTrack)")
+        # --- Group 3: Corrective Sculpt Layer (Non-Destructive geoTrack_correctiveBS) ---
+        kf_grp = QtWidgets.QGroupBox("3. Corrective Sculpt Layer (geoTrack_correctiveBS)")
         kl = QtWidgets.QVBoxLayout(kf_grp)
         kl.setSpacing(5)
 
         kf_desc = QtWidgets.QLabel(
-            "Use Grab / Smooth / Relax Brush (or Move Tool) on slipping frames, click 'Mark Warp Key', "
-            "then run 'Refine Between Warp Keys (AdjustTrack)' to smoothly blend your fixes "
-            "across the full shot without shifting other frames."
+            "Sculpt directly on any frame with Grab / Smooth / Relax Brush, then click '+ Sculpt Fix'. "
+            "Fixes live in their own top BlendShape (never overwritten by re-tracking) with smooth "
+            "auto-crossfade animation curves editable in Maya's Graph Editor."
         )
         kf_desc.setWordWrap(True)
         kf_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
@@ -1222,17 +1223,32 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         kl.addLayout(sculpt_row)
 
         kf_btn_row = QtWidgets.QHBoxLayout()
-        self.mw_mark_key_btn = QtWidgets.QPushButton("Mark Warp Key")
+        self.mw_mark_key_btn = QtWidgets.QPushButton("+ Sculpt Fix")
         self.mw_mark_key_btn.setStyleSheet("background-color: #9e7314; color: white; font-weight: bold;")
-        self.mw_del_key_btn = QtWidgets.QPushButton("Del Key")
-        self.mw_clear_keys_btn = QtWidgets.QPushButton("Clear Keys")
-        kf_btn_row.addWidget(self.mw_mark_key_btn)
+        self.mw_mark_key_btn.setToolTip(
+            "Auto-commits active brush, writes exact delta into geoTrack_correctiveBS.fix_F<frame>,\n"
+            "and creates smooth 0 -> 1 -> 0 crossfade keys (click again to overwrite cleanly)."
+        )
+        kf_btn_row.addWidget(self.mw_mark_key_btn, 1)
+        kf_btn_row.addWidget(QtWidgets.QLabel("Fade ±:"))
+        self.mw_fade_spin = QtWidgets.QSpinBox()
+        self.mw_fade_spin.setRange(1, 30)
+        self.mw_fade_spin.setValue(8)
+        self.mw_fade_spin.setFixedWidth(48)
+        self.mw_fade_spin.setToolTip("Smooth crossfade range (frames) on each side of a Sculpt Fix")
+        kf_btn_row.addWidget(self.mw_fade_spin)
+        self.mw_del_key_btn = QtWidgets.QPushButton("Del Fix")
+        self.mw_clear_keys_btn = QtWidgets.QPushButton("Clear Fixes")
+        self.mw_graph_editor_btn = QtWidgets.QPushButton("Graph Editor")
+        self.mw_graph_editor_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
+        self.mw_graph_editor_btn.setToolTip("Select geoTrack_correctiveBS and open Maya Graph Editor")
         kf_btn_row.addWidget(self.mw_del_key_btn)
         kf_btn_row.addWidget(self.mw_clear_keys_btn)
+        kf_btn_row.addWidget(self.mw_graph_editor_btn)
         kl.addLayout(kf_btn_row)
 
         wk_bar_row = QtWidgets.QHBoxLayout()
-        wk_bar_row.addWidget(QtWidgets.QLabel("Warp Keys:"))
+        wk_bar_row.addWidget(QtWidgets.QLabel("Sculpt Fixes:"))
         self.mw_keys_scroll = QtWidgets.QScrollArea()
         self.mw_keys_scroll.setWidgetResizable(True)
         self.mw_keys_scroll.setFixedHeight(28)
@@ -1247,10 +1263,16 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         wk_bar_row.addWidget(self.mw_keys_scroll, 1)
         kl.addLayout(wk_bar_row)
 
-        self.mw_refine_keys_btn = QtWidgets.QPushButton("Refine Between Warp Keys (Bidirectional)")
-        self.mw_refine_keys_btn.setStyleSheet("background-color: #1f5c8a; color: white; font-weight: bold;")
-        self.mw_refine_keys_btn.setMinimumHeight(28)
-        kl.addWidget(self.mw_refine_keys_btn)
+        fix_env_row = QtWidgets.QHBoxLayout()
+        fix_env_row.addWidget(QtWidgets.QLabel("Fix Strength:"))
+        self.mw_fix_env_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.mw_fix_env_slider.setRange(0, 100)
+        self.mw_fix_env_slider.setValue(100)
+        self.mw_fix_env_lbl = QtWidgets.QLabel("100%")
+        self.mw_fix_env_lbl.setFixedWidth(38)
+        fix_env_row.addWidget(self.mw_fix_env_slider, 1)
+        fix_env_row.addWidget(self.mw_fix_env_lbl)
+        kl.addLayout(fix_env_row)
 
         layout.addWidget(kf_grp)
         layout.addStretch()
@@ -1635,7 +1657,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mw_mark_key_btn.clicked.connect(self._on_mw_mark_key)
         self.mw_del_key_btn.clicked.connect(self._on_mw_del_key)
         self.mw_clear_keys_btn.clicked.connect(self._on_mw_clear_keys)
-        self.mw_refine_keys_btn.clicked.connect(self._on_mw_refine_keys)
+        self.mw_graph_editor_btn.clicked.connect(self._on_mw_open_graph_editor)
+        self.mw_fix_env_slider.valueChanged.connect(self._on_mw_fix_env_changed)
 
         self.track_back_btn.clicked.connect(self._on_track_backward)
         self.step_back_btn.clicked.connect(lambda: self._on_track_step(-1))
@@ -2941,21 +2964,38 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.notify()
 
     def _on_mw_mark_key(self):
-        _ok, msg, _cnt = mesh_warp.mark_warp_keyframe(self.state.mesh_transform)
+        fade_f = int(self.mw_fade_spin.value()) if hasattr(self, "mw_fade_spin") else 8
+        _ok, msg, _cnt = corrective_sculpt.add_or_update_sculpt_fix(
+            self.state.mesh_transform, fade_frames=fade_f
+        )
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
 
     def _on_mw_del_key(self):
-        _ok, msg = mesh_warp.delete_warp_keyframe(self.state.mesh_transform)
+        fade_f = int(self.mw_fade_spin.value()) if hasattr(self, "mw_fade_spin") else 8
+        _ok, msg = corrective_sculpt.delete_sculpt_fix(
+            self.state.mesh_transform, fade_frames=fade_f
+        )
         self.state.last_status = msg
         self.state.notify()
         self._refresh_viewport()
 
     def _on_mw_clear_keys(self):
-        _ok, msg = mesh_warp.clear_warp_keyframes()
+        _ok, msg = corrective_sculpt.clear_all_sculpt_fixes(self.state.mesh_transform)
         self.state.last_status = msg
         self.state.notify()
+        self._refresh_viewport()
+
+    def _on_mw_open_graph_editor(self):
+        _ok, msg = corrective_sculpt.open_graph_editor_for_fixes(self.state.mesh_transform)
+        self.state.last_status = msg
+        self.status_label.setText(msg)
+
+    def _on_mw_fix_env_changed(self, val: int):
+        self.mw_fix_env_lbl.setText(f"{val}%")
+        corrective_sculpt.set_corrective_envelope(self.state.mesh_transform, val / 100.0)
+        self._refresh_viewport()
 
     def _on_mw_refine_keys(self):
         if self.mw_preview_btn.isChecked():
@@ -3103,15 +3143,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.mw_bake_combo.setCurrentIndex(bk_idx)
         self.mw_bake_combo.blockSignals(False)
 
-        # Warp Keyframes pill bar
+        # Corrective Sculpt Layer pill bar (`geoTrack_correctiveBS`)
         cur_f = self.state.current_frame()
-        w_keys = mesh_warp.get_warp_keyframes()
+        fixes = corrective_sculpt.list_sculpt_fixes(self.state.mesh_transform)
         while self.mw_keys_layout.count():
             child = self.mw_keys_layout.takeAt(0)
             if child.widget() is not None:
                 child.widget().deleteLater()
-        if w_keys:
-            for wf in w_keys:
+        if fixes:
+            for wf, _alias, _widx in fixes:
                 btn = QtWidgets.QPushButton(f"F{wf}")
                 btn.setFixedHeight(20)
                 btn.setMinimumWidth(36)
@@ -3123,10 +3163,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
                 self.mw_keys_layout.addWidget(btn)
             self.mw_keys_layout.addStretch()
         else:
-            empty_lbl = QtWidgets.QLabel("None (sculpt mesh & click 'Mark Warp Key')")
+            empty_lbl = QtWidgets.QLabel("None (sculpt mesh & click '+ Sculpt Fix')")
             empty_lbl.setStyleSheet("color: #888888; font-size: 11px;")
             self.mw_keys_layout.addWidget(empty_lbl)
             self.mw_keys_layout.addStretch()
+
+        corr_bs = corrective_sculpt.find_corrective_bs(self.state.mesh_transform)
+        if corr_bs and hasattr(self, "mw_fix_env_slider"):
+            f_pct = int(round(float(cmds.getAttr(f"{corr_bs}.envelope")) * 100.0))
+            self.mw_fix_env_slider.blockSignals(True)
+            self.mw_fix_env_slider.setValue(f_pct)
+            self.mw_fix_env_slider.blockSignals(False)
+            self.mw_fix_env_lbl.setText(f"{f_pct}%")
 
         self.mw_ref_spin.blockSignals(True)
         self.mw_ref_spin.setValue(int(getattr(self.state, "mesh_warp_ref_frame", 1)))
@@ -3248,7 +3296,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
                 pass
             return
         # Fast path while actively dragging a pin: skip heavy widget rebuilds so dragging stays silky smooth
-        if self.state.active_pin_id is not None:
+        if self.state.tool_active and self.state.active_pin_id is not None:
             pins = self.state.pins
             cur_f = self.state.current_frame()
             is_pinned_f = self.state.is_frame_pinned(cur_f)
@@ -3257,6 +3305,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
                     f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px"
                 )
             self.status_label.setText(self.state.last_status)
+            p_key = (cur_f, tuple(self.state.get_pinned_frames()))
+            if p_key != getattr(self, "_last_pin_keys_bar", None):
+                self._last_pin_keys_bar = p_key
+                self._rebuild_pin_keys_bar(cur_f)
             return
         self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self.mesh_edit.setText(self.state.mesh_transform)
@@ -3344,17 +3396,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         if self.state.tool_active:
             self.toggle_tool_btn.setText("Pin Tool ACTIVE (Click to Exit)")
             self.toggle_tool_btn.setStyleSheet(
-                "QPushButton { background-color: #2e7d32; color: #ffffff; font-weight: bold; border: 1px solid #4caf50; border-radius: 3px; }"
-                "QPushButton:hover { background-color: #388e3c; }"
+                "QPushButton { background-color: #b82929; color: #ffffff; font-weight: bold; border: 1px solid #e05555; border-radius: 3px; }"
+                "QPushButton:hover { background-color: #cf3434; }"
+                "QPushButton:pressed { background-color: #911f1f; }"
             )
         else:
             self.toggle_tool_btn.setText(
                 "Activate Pin Tool   (LMB: Pin  |  Shift+LMB: Del  |  Alt+Drag: Cam)"
             )
             self.toggle_tool_btn.setStyleSheet(
-                "QPushButton { background-color: #245e78; color: #ffffff; font-weight: bold; border: 1px solid #3c8db3; border-radius: 3px; }"
-                "QPushButton:hover { background-color: #2d7494; }"
-                "QPushButton:pressed { background-color: #1b485c; }"
+                "QPushButton { background-color: #225b8c; color: #ffffff; font-weight: bold; border: 1px solid #4a8fc4; border-radius: 3px; }"
+                "QPushButton:hover { background-color: #2a6da6; }"
+                "QPushButton:pressed { background-color: #19456b; }"
             )
         self.toggle_tool_btn.blockSignals(False)
 
@@ -3381,7 +3434,24 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.pins_table.setItem(row, 2, err_item)
             self.pins_table.setCellWidget(row, 3, del_btn)
 
+        self._rebuild_pin_keys_bar(cur_f)
+
+        if pins and is_pinned_f:
+            self.error_label.setText(
+                f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px"
+            )
+        elif pins:
+            self.error_label.setText(
+                f"F{cur_f} [RIDING] | {len(pins)} pins (drag any to pin)"
+            )
+        else:
+            self.error_label.setText(f"F{cur_f} | 0 pins | Pin Keys: {len(self.state.get_pinned_frames())}")
+
+        self.status_label.setText(self.state.last_status)
+
+    def _rebuild_pin_keys_bar(self, cur_f: int):
         pinned_frames = self.state.get_pinned_frames()
+        self._last_pin_keys_bar = (cur_f, tuple(pinned_frames))
         while self.pin_keys_layout.count():
             child = self.pin_keys_layout.takeAt(0)
             if child.widget() is not None:
@@ -3407,19 +3477,6 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             empty_lbl.setStyleSheet("color: #888888; font-size: 11px;")
             self.pin_keys_layout.addWidget(empty_lbl)
             self.pin_keys_layout.addStretch()
-
-        if pins and is_pinned_f:
-            self.error_label.setText(
-                f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px"
-            )
-        elif pins:
-            self.error_label.setText(
-                f"F{cur_f} [RIDING] | {len(pins)} pins (drag any to pin)"
-            )
-        else:
-            self.error_label.setText(f"F{cur_f} | 0 pins | Pin Keys: {len(pinned_frames)}")
-
-        self.status_label.setText(self.state.last_status)
 
     def keyPressEvent(self, event):
         mods = event.modifiers()

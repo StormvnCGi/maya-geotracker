@@ -1912,56 +1912,67 @@ def mark_warp_keyframe(mesh_transform: str, frame: Optional[int] = None) -> Tupl
         # Immediate zero-jump visual persistence onto active geoTrack_surfaceWarpBS
         bs = find_warp_blendshape(mesh_transform)
         if bs and cmds.objExists(bs):
-            V_bs_now, _t3, _f3 = _get_mesh_verts_and_tris(mesh_transform)
-            D_corr = D_key - (V_bs_now - V_base)
-            if float(np.max(np.linalg.norm(D_corr, axis=1))) > 1e-4:
-                t_name = f"warpKey_F{int(f_num)}"
-                existing_tgts = face_tracker.get_blendshape_targets(bs)
-                if t_name in existing_tgts:
-                    # Update target in place via duplicate trick or delete index? Replace via weight index
-                    idx_t = existing_tgts.index(t_name)
-                    dup = cmds.duplicate(mesh_transform, name=f"__gt_wk_{t_name}")[0]
+            t_name = f"warpKey_F{int(f_num)}"
+            existing_tgts = face_tracker.get_blendshape_targets(bs)
+
+            # Resolve true sparse Maya weight index from aliasAttr (never assume dense list index!)
+            def _resolve_bs_weight_index(bs_node: str, alias_name: str) -> Optional[int]:
+                aliases = cmds.aliasAttr(bs_node, query=True) or []
+                for i in range(0, len(aliases) - 1, 2):
+                    if aliases[i] == alias_name:
+                        plug = aliases[i + 1]
+                        if "[" in plug and "]" in plug:
+                            try:
+                                return int(plug.split("[", 1)[1].split("]", 1)[0])
+                            except Exception:
+                                pass
+                return None
+
+            def _write_bs_target_delta(bs_node: str, weight_idx: int, delta_arr: np.ndarray) -> None:
+                """Directly write sparse per-vertex deltas into inputPointsTarget (Parallel-Eval safe!)."""
+                item_plug = f"{bs_node}.inputTarget[0].inputTargetGroup[{int(weight_idx)}].inputTargetItem[6000]"
+                # Disconnect any leftover inputGeomTarget so Maya always uses our stored delta array
+                conns = cmds.listConnections(f"{item_plug}.inputGeomTarget", plugs=True, source=True, destination=False) or []
+                for src in conns:
                     try:
-                        # Build delta directly on V_base? Wait: blendShape target delta = target - base_at_orig
-                        fn_dup = om2.MFnMesh(camera_utils.get_mesh_shape_dag(dup))
-                        # Evaluate current target base by turning off this target
-                        old_w = float(cmds.getAttr(f"{bs}.{t_name}"))
-                        cmds.setAttr(f"{bs}.{t_name}", 0.0)
-                        V_no_t, _, _ = _get_mesh_verts_and_tris(mesh_transform)
-                        D_needed = V_sculpted - V_no_t
-                        cmds.setAttr(f"{bs}.{t_name}", old_w)
-                        orig_pts = np.asarray(fn_dup.getPoints(om2.MSpace.kObject), dtype=np.float64)[:, :3]
-                        pts_tgt = V_base + D_needed
-                        fn_dup.setPoints(
-                            om2.MPointArray([om2.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in pts_tgt]),
-                            om2.MSpace.kObject,
-                        )
-                        cmds.connectAttr(f"{dup}.worldMesh[0]", f"{bs}.inputTarget[0].inputTargetGroup[{idx_t}].inputTargetItem[6000].inputGeomTarget", force=True)
-                        cmds.refresh(force=True)
-                        cmds.disconnectAttr(f"{dup}.worldMesh[0]", f"{bs}.inputTarget[0].inputTargetGroup[{idx_t}].inputTargetItem[6000].inputGeomTarget")
-                    finally:
-                        if cmds.objExists(dup):
-                            cmds.delete(dup)
-                else:
+                        cmds.disconnectAttr(src, f"{item_plug}.inputGeomTarget")
+                    except Exception:
+                        pass
+                nz_idx = np.where(np.linalg.norm(delta_arr, axis=1) > 1e-6)[0]
+                if len(nz_idx) == 0:
+                    cmds.setAttr(f"{item_plug}.inputComponentsTarget", 0, type="componentList")
+                    cmds.setAttr(f"{item_plug}.inputPointsTarget", 0, type="pointArray")
+                    return
+                comp_list = [f"vtx[{int(v)}]" for v in nz_idx]
+                pts_list = [
+                    (float(delta_arr[v, 0]), float(delta_arr[v, 1]), float(delta_arr[v, 2]), 1.0)
+                    for v in nz_idx
+                ]
+                cmds.setAttr(f"{item_plug}.inputComponentsTarget", len(comp_list), *comp_list, type="componentList")
+                cmds.setAttr(f"{item_plug}.inputPointsTarget", len(pts_list), *pts_list, type="pointArray")
+
+            idx_t = _resolve_bs_weight_index(bs, t_name) if t_name in existing_tgts else None
+            if idx_t is not None:
+                # Overwriting an existing Warp Key: measure mesh with ONLY this target off
+                old_w = float(cmds.getAttr(f"{bs}.{t_name}"))
+                cmds.setAttr(f"{bs}.{t_name}", 0.0)
+                V_no_t, _, _ = _get_mesh_verts_and_tris(mesh_transform)
+                D_needed = V_sculpted - V_no_t
+                cmds.setAttr(f"{bs}.{t_name}", old_w)
+                _write_bs_target_delta(bs, idx_t, D_needed)
+            else:
+                V_bs_now, _t3, _f3 = _get_mesh_verts_and_tris(mesh_transform)
+                D_corr = D_key - (V_bs_now - V_base)
+                if float(np.max(np.linalg.norm(D_corr, axis=1))) > 1e-4:
                     m_idxs = cmds.getAttr(f"{bs}.w", multiIndices=True) or []
                     next_idx = (max(int(i) for i in m_idxs) + 1) if m_idxs else 0
-                    dup = cmds.duplicate(mesh_transform, name=f"__gt_wk_{t_name}")[0]
+                    cmds.setAttr(f"{bs}.w[{next_idx}]", 0.0)
                     try:
-                        fn_dup = om2.MFnMesh(camera_utils.get_mesh_shape_dag(dup))
-                        # Target relative to blendShape base (V_base at current frame)
-                        pts_tgt = V_base + D_corr
-                        fn_dup.setPoints(
-                            om2.MPointArray([om2.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in pts_tgt]),
-                            om2.MSpace.kObject,
-                        )
-                        cmds.blendShape(bs, edit=True, target=(mesh_transform, next_idx, dup, 1.0))
-                        try:
-                            cmds.aliasAttr(t_name, f"{bs}.w[{next_idx}]")
-                        except Exception:
-                            pass
-                    finally:
-                        if cmds.objExists(dup):
-                            cmds.delete(dup)
+                        cmds.aliasAttr(t_name, f"{bs}.w[{next_idx}]")
+                    except Exception:
+                        pass
+                    _write_bs_target_delta(bs, next_idx, D_corr)
+            if cmds.objExists(f"{bs}.{t_name}"):
                 cmds.setKeyframe(bs, attribute=t_name, time=int(f_num) - 1, value=0.0)
                 cmds.setKeyframe(bs, attribute=t_name, time=int(f_num), value=1.0)
                 cmds.setKeyframe(bs, attribute=t_name, time=int(f_num) + 1, value=0.0)
