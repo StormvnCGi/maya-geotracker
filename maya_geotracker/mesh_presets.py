@@ -34,6 +34,9 @@ SOURCE_VERT_MAP_ATTR = "geoTrackSourceVertMap"
 
 BUILTIN_PRESET_NAMES = [
     "Head (VFX Clean)",
+    "Head (Google GNM)",
+    "Head Clean (Google GNM)",
+    "Face Mask (Google GNM)",
     "Face Mask (VFX Front)",
     "Hand (Human)",
     "Car (Sedan)",
@@ -391,6 +394,18 @@ def create_preset_mesh(preset_name: str, camera_transform: str = "") -> str:
     elif preset_name in ("Head (VFX Clean)", "Head (Human Base)"):
         mesh = _create_human_head("geoTrack_HumanHead")
         dist = 48.0
+    elif preset_name == "Head (Google GNM)":
+        from maya_geotracker import gnm_model
+        mesh = gnm_model.create_gnm_head_mesh("geoTrack_GNMHead")
+        dist = 48.0
+    elif preset_name == "Head Clean (Google GNM)":
+        from maya_geotracker import gnm_model
+        mesh = gnm_model.create_gnm_clean_head_mesh("geoTrack_GNMHeadClean")
+        dist = 48.0
+    elif preset_name == "Face Mask (Google GNM)":
+        from maya_geotracker import gnm_model
+        mesh = gnm_model.create_gnm_face_mask_mesh("geoTrack_GNMFaceMask")
+        dist = 45.0
     elif preset_name in ("Face Mask (VFX Front)", "Face Mask (Human Front)"):
         mesh = _create_human_face_mask("geoTrack_FaceMask")
         dist = 45.0

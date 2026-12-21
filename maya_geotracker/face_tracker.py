@@ -162,12 +162,18 @@ def create_auto_face_blendshapes(
             mp_restore = om2.MPointArray([om2.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in V0])
             fn_chk.setPoints(mp_restore, om2.MSpace.kObject)
 
-    ict_specs = _try_load_ict_facs_specs(mesh_transform, len(V0))
-    if ict_specs is not None:
-        specs = ict_specs
-        source_label = "ICT Light-Stage FACS"
+    from maya_geotracker import gnm_model
+    if gnm_model.is_gnm_mesh(mesh_transform):
+        gnm_names, gnm_deltas = gnm_model.load_gnm_expression_basis(core_only=False, mesh_transform=mesh_transform)
+        specs = [(gnm_names[k], gnm_deltas[k]) for k in range(len(gnm_names))]
+        source_label = "Google GNM OpenXR FACS"
     else:
-        source_label = "procedural facial"
+        ict_specs = _try_load_ict_facs_specs(mesh_transform, len(V0))
+        if ict_specs is not None:
+            specs = ict_specs
+            source_label = "ICT Light-Stage FACS"
+        else:
+            source_label = "procedural facial"
         bmin = V0.min(axis=0)
         bmax = V0.max(axis=0)
         ext = np.maximum(bmax - bmin, 1e-3)
@@ -364,16 +370,27 @@ def get_face_mask_preset_faces(mesh_transform: str, preset_key: str) -> List[int
         else:
             y_cut = y_brow_low - 0.35
         mask |= face_centers[:, 1] >= y_cut
-        # On full Head meshes, also mask side/back hair and lower neck behind ears & below chin
-        if float(V_neu[:, 2].min()) < -2.0:
+        # On full Head meshes, also mask side/back hair and lower neck behind ears & below chin.
+        # Use IOD-proportional offsets so ICT (~4.24 cm) and GNM (~6.26 cm) scale identically.
+        # Skip back-of-head/neck cut on `Face Mask (Google GNM)` since it has no back or neck.
+        preset_id_m = ""
+        if cmds.attributeQuery(mesh_presets.PRESET_ID_ATTR, node=mesh_transform, exists=True):
+            preset_id_m = str(cmds.getAttr(f"{mesh_transform}.{mesh_presets.PRESET_ID_ATTR}") or "")
+        from maya_geotracker import gnm_model as _gnm_m
+        iod = (
+            float(np.linalg.norm(l_eye.mean(axis=0) - r_eye.mean(axis=0)))
+            if (r_eye is not None and l_eye is not None)
+            else 4.24
+        )
+        if preset_id_m != _gnm_m.GNM_FACE_MASK_PRESET_ID and float(V_neu[:, 2].min()) < -0.45 * iod:
             if r_eye is not None and l_eye is not None:
                 eye_z_min = float(min(np.min(r_eye[:, 2]), np.min(l_eye[:, 2])))
-                mask |= face_centers[:, 2] < (eye_z_min - 2.6)
+                mask |= face_centers[:, 2] < (eye_z_min - 0.62 * iod)
             elif brows is not None:
-                mask |= face_centers[:, 2] < (float(np.min(brows[:, 2])) - 2.8)
+                mask |= face_centers[:, 2] < (float(np.min(brows[:, 2])) - 0.66 * iod)
             chin = slot_map.get(8)
             if chin is not None:
-                mask |= face_centers[:, 1] < (float(chin[1]) - 0.6)
+                mask |= face_centers[:, 1] < (float(chin[1]) - 0.15 * iod)
 
     if "eyes" in keys:
         for eye_pts in (r_eye, l_eye):
@@ -419,6 +436,16 @@ def get_face_mask_preset_faces(mesh_transform: str, preset_key: str) -> List[int
                 + ((face_centers[:, 2] - nw_c[2]) / (1.8 * nw_w)) ** 2
             )
             mask |= (d2_nw <= 1.0) & (face_centers[:, 1] <= y_bridge_cut)
+
+    # On Google GNM Head, exclude internal eyeballs/teeth/gums/tongue on eyes, mouth_nose & rigid_face
+    if face_reshape.get_head_model_type(mesh_transform) == "gnm":
+        from maya_geotracker import gnm_model
+        int_m = gnm_model.get_gnm_internal_mask(mesh_transform=mesh_transform)
+        if np.any(int_m) and ("eyes" in keys or "mouth_nose" in keys or preset_key == "rigid_face"):
+            for fi in range(n_polys):
+                v_list = list(fn_mesh.getPolygonVertices(fi))
+                if any(int_m[vi] for vi in v_list):
+                    mask[fi] = True
 
     return [int(i) for i in np.where(mask)[0].tolist()]
 
@@ -785,16 +812,20 @@ def _pair_lr_targets(target_names: List[str]) -> List[Tuple[int, int, float]]:
         partner = None
         if name.endswith("_L"):
             partner = name[:-2] + "_R"
+        elif name.endswith("_l"):
+            partner = name[:-2] + "_r"
         elif name.endswith("Left"):
             partner = name[:-4] + "Right"
+        elif name.endswith("_left"):
+            partner = name[:-5] + "_right"
         if partner and partner in idx_map:
             j = idx_map[partner]
             seen.add(i)
             seen.add(j)
             low = name.lower()
-            if "eyeblink" in low:
+            if "eyeblink" in low or "eyes_closed" in low:
                 mult = 0.08
-            elif "mouthsmile" in low or "mouthfrown" in low or "mouthstretch" in low:
+            elif "mouthsmile" in low or "mouthfrown" in low or "mouthstretch" in low or "lip_corner" in low:
                 mult = 0.25
             else:
                 mult = 0.55
@@ -878,6 +909,7 @@ def _build_ict_landmark_evaluator(
         lm_excluded = excl_vert[tv[:, 0]] & excl_vert[tv[:, 1]] & excl_vert[tv[:, 2]]
 
     return {
+        "backend": str(dense_map.get("backend", "MP478")),
         "mp_indices": mp_idx,
         "p0_lm": p0_lm,
         "d_lm": d_lm,
@@ -948,8 +980,9 @@ def _calibrate_neutral_static_offsets(
     bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
     if bgr is None:
         return None
-    det = face_reshape.detect_dense_landmarks_with_crop(bgr)
-    if det is None or det[4] != "MP478":
+    target_be = str(lm_eval.get("backend", "MP478"))
+    det = face_reshape.detect_dense_landmarks_with_crop(bgr, preferred_backend=target_be)
+    if det is None or det[4] != target_be:
         return None
     _bbox, pts_img, _crop_xyz, _lm5, _backend = det
     img_h, img_w = bgr.shape[:2]
@@ -1509,8 +1542,9 @@ def track_blendshapes_range(
                     img_path_next = tracker.resolve_image_path_for_frame(img_plane, f_next)
                     bgr_next = cv2.imread(img_path_next, cv2.IMREAD_COLOR) if img_path_next else None
                     if bgr_next is not None:
-                        det_next = face_reshape.detect_dense_landmarks_with_crop(bgr_next)
-                        if det_next is not None and det_next[4] == "MP478":
+                        target_be = str(lm_eval.get("backend", "MP478"))
+                        det_next = face_reshape.detect_dense_landmarks_with_crop(bgr_next, preferred_backend=target_be)
+                        if det_next is not None and det_next[4] == target_be:
                             pts_img_next = det_next[1]
                             bh_n, bw_n = bgr_next.shape[:2]
                             sc_xy = np.array([float(img_w) / float(max(1, bw_n)), float(img_h) / float(max(1, bh_n))], dtype=np.float64)
@@ -1518,6 +1552,13 @@ def track_blendshapes_range(
                             lm_w_vis, _proj_prev, yaw_deg = _compute_lm_vis_weights(
                                 lm_eval, R_next, t_next, K_next, dist_coeffs, w_prev, occ_next, img_w, img_h
                             )
+                            if target_be == "GLR729" and det_next[2] is not None:
+                                in_b_glr = (
+                                    (obs_lm_raw[:, 0] >= 2.0) & (obs_lm_raw[:, 0] <= float(img_w) - 2.0)
+                                    & (obs_lm_raw[:, 1] >= 2.0) & (obs_lm_raw[:, 1] <= float(img_h) - 2.0)
+                                )
+                                sig_n = np.asarray(det_next[2], dtype=np.float64)[lm_eval["mp_indices"]] * float(max(sc_xy[0], sc_xy[1]))
+                                lm_w_vis = np.where(in_b_glr, lm_w_vis / (1.0 + (sig_n / 6.0) ** 2), 0.0)
                             if neu_cal is not None:
                                 face_px_sc = max(40.0, float(max(obs_lm_raw[:, 0].ptp(), obs_lm_raw[:, 1].ptp())))
                                 yaw_diff = abs(yaw_deg - float(neu_cal["yaw_deg"]))
@@ -1792,8 +1833,9 @@ def track_face_joint_range(
                 img_path_next = tracker.resolve_image_path_for_frame(img_plane, f_next)
                 bgr_next = cv2.imread(img_path_next, cv2.IMREAD_COLOR) if img_path_next else None
                 if bgr_next is not None:
-                    det_next = face_reshape.detect_dense_landmarks_with_crop(bgr_next)
-                    if det_next is not None and det_next[4] == "MP478":
+                    target_be = str(lm_eval.get("backend", "MP478"))
+                    det_next = face_reshape.detect_dense_landmarks_with_crop(bgr_next, preferred_backend=target_be)
+                    if det_next is not None and det_next[4] == target_be:
                         pts_img_next = det_next[1]
                         bh_n, bw_n = bgr_next.shape[:2]
                         sc_xy = np.array([float(img_w) / float(max(1, bw_n)), float(img_h) / float(max(1, bh_n))], dtype=np.float64)
@@ -1801,6 +1843,13 @@ def track_face_joint_range(
                         lm_w_vis, _proj_prev, yaw_deg = _compute_lm_vis_weights(
                             lm_eval, R_base, t_base, K_next, dist_coeffs, w_prev, occ_next, img_w, img_h
                         )
+                        if target_be == "GLR729" and det_next[2] is not None:
+                            in_b_glr = (
+                                (obs_lm_raw[:, 0] >= 2.0) & (obs_lm_raw[:, 0] <= float(img_w) - 2.0)
+                                & (obs_lm_raw[:, 1] >= 2.0) & (obs_lm_raw[:, 1] <= float(img_h) - 2.0)
+                            )
+                            sig_n = np.asarray(det_next[2], dtype=np.float64)[lm_eval["mp_indices"]] * float(max(sc_xy[0], sc_xy[1]))
+                            lm_w_vis = np.where(in_b_glr, lm_w_vis / (1.0 + (sig_n / 6.0) ** 2), 0.0)
                         if neu_cal is not None:
                             face_px_sc = max(40.0, float(max(obs_lm_raw[:, 0].ptp(), obs_lm_raw[:, 1].ptp())))
                             yaw_diff = abs(yaw_deg - float(neu_cal["yaw_deg"]))

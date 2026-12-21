@@ -120,6 +120,10 @@ def _get_mesh_5_landmarks_3d(mesh_transform: str) -> np.ndarray:
     if cmds.attributeQuery(mesh_presets.PRESET_ID_ATTR, node=mesh_transform, exists=True):
         preset_id = str(cmds.getAttr(f"{mesh_transform}.{mesh_presets.PRESET_ID_ATTR}") or "")
 
+    from maya_geotracker import gnm_model
+    if gnm_model.is_gnm_mesh(mesh_transform):
+        return gnm_model.get_gnm_5_landmarks_3d(mesh_transform=mesh_transform)
+
     is_ict_head = (ict_count > 0 and len(V) == ict_count) or (preset_id == "ict_vfx_head" and ict_count > 0)
     if is_ict_head:
         return ict_5.copy()
@@ -353,7 +357,22 @@ def auto_align_face_at_current_frame() -> Tuple[bool, str]:
     K_img = tracker.get_image_plate_intrinsics(cam, img_w, img_h)
     dist_coeffs = camera_utils.get_dist_coeffs(state.lens_k1, state.lens_k2)
 
-    # 1. Primary path: OpenCV YuNet neural detector -> exact 5-landmark 6-DoF PnP
+    # 1. On Google GNM Head, prefer dense GLR-729 hockey_mask outer-face PnP over 5-pt YuNet
+    from maya_geotracker import gnm_model
+    if gnm_model.is_gnm_mesh(mesh) and gnm_model.is_glr_available():
+        glr_res = gnm_model.solve_pnp_from_glr(bgr, K_img, dist_coeffs, scale, mesh_transform=mesh)
+        if glr_res is not None:
+            R_cv, t_cv, med_err, bbox, _pts_img = glr_res
+            state.push_undo()
+            animated_node = camera_utils.apply_cv_pose(mesh, cam, R_cv, t_cv, track_mode=state.track_mode)
+            if state.auto_keyframe:
+                cmds.setKeyframe(animated_node, attribute=["tx", "ty", "tz", "rx", "ry", "rz"])
+            return True, (
+                f"Auto-Aligned '{mesh}' (Google GLR-729 hockey_mask PnP, "
+                f"{bbox[2]}x{bbox[3]} px, Med Err {med_err:.1f} px)."
+            )
+
+    # 2. Primary path: OpenCV YuNet neural detector -> exact 5-landmark 6-DoF PnP
     yunet_hit = _detect_face_yunet(bgr)
     if yunet_hit is not None:
         bbox, lm_5_2d, score = yunet_hit

@@ -740,24 +740,40 @@ def build_auto_face_skin_weights(mesh_transform: str) -> Tuple[bool, str, int]:
     l_eye = np.asarray([slot_map[i] for i in range(42, 48) if i in slot_map], dtype=np.float64)
 
     pin_mask = np.zeros(n_verts, dtype=bool)
-    if len(brows) > 0:
-        y_brow_max = float(np.max(brows[:, 1]))
-        if len(r_eye) > 0 and len(l_eye) > 0:
-            y_eye_top = float(max(np.max(r_eye[:, 1]), np.max(l_eye[:, 1])))
+    if face_reshape.get_head_model_type(mesh_transform) == "gnm":
+        # On Google GNM Head, use the canonical outer-face `hockey_mask` vertex group
+        # and pin 100% of hair, ears, neck, eyeballs, teeth, gums, and tongue at 0.0.
+        from maya_geotracker import gnm_model
+        hm = gnm_model.get_gnm_vertex_group("hockey_mask", mesh_transform=mesh_transform)
+        int_m = gnm_model.get_gnm_internal_mask(mesh_transform=mesh_transform)
+        if hm is not None and len(hm) == n_verts:
+            pin_mask = (~hm) | int_m
         else:
-            y_eye_top = y_brow_max - 0.8
-        y_cut_top = y_brow_max + 0.55 * max(0.6, y_brow_max - y_eye_top)
-        pin_mask |= V_neu[:, 1] > y_cut_top
+            pin_mask |= int_m
+    else:
+        if len(brows) > 0:
+            y_brow_max = float(np.max(brows[:, 1]))
+            if len(r_eye) > 0 and len(l_eye) > 0:
+                y_eye_top = float(max(np.max(r_eye[:, 1]), np.max(l_eye[:, 1])))
+            else:
+                y_eye_top = y_brow_max - 0.8
+            y_cut_top = y_brow_max + 0.55 * max(0.6, y_brow_max - y_eye_top)
+            pin_mask |= V_neu[:, 1] > y_cut_top
 
-    if float(V_neu[:, 2].min()) < -2.0:
-        if len(r_eye) > 0 and len(l_eye) > 0:
-            eye_z_min = float(min(np.min(r_eye[:, 2]), np.min(l_eye[:, 2])))
-            pin_mask |= V_neu[:, 2] < (eye_z_min - 2.6)
-        elif len(brows) > 0:
-            pin_mask |= V_neu[:, 2] < (float(np.min(brows[:, 2])) - 2.8)
-        chin = slot_map.get(8)
-        if chin is not None:
-            pin_mask |= V_neu[:, 1] < (float(chin[1]) - 0.6)
+        iod = (
+            float(np.linalg.norm(l_eye.mean(axis=0) - r_eye.mean(axis=0)))
+            if (len(r_eye) > 0 and len(l_eye) > 0)
+            else 4.24
+        )
+        if float(V_neu[:, 2].min()) < -0.45 * iod:
+            if len(r_eye) > 0 and len(l_eye) > 0:
+                eye_z_min = float(min(np.min(r_eye[:, 2]), np.min(l_eye[:, 2])))
+                pin_mask |= V_neu[:, 2] < (eye_z_min - 0.62 * iod)
+            elif len(brows) > 0:
+                pin_mask |= V_neu[:, 2] < (float(np.min(brows[:, 2])) - 0.66 * iod)
+            chin = slot_map.get(8)
+            if chin is not None:
+                pin_mask |= V_neu[:, 1] < (float(chin[1]) - 0.15 * iod)
 
     w = np.where(pin_mask, 0.0, 1.0).astype(np.float64)
     A = _build_mesh_adjacency(n_verts, tri_idx)
@@ -1260,6 +1276,7 @@ def _build_ict_warp_landmarks(
     lm_w_eff = lm_w * base_mult
 
     return {
+        "backend": str(dense_map.get("backend", "MP478")),
         "tv": tv[in_active],
         "sub_tv": sub_tv[in_active],
         "tb": tb[in_active],
@@ -2222,8 +2239,9 @@ def _track_warp_segment(
         p_ref_img = tracker.resolve_image_path_for_frame(img_plane, ref_f)
         bgr_ref = cv2.imread(p_ref_img, cv2.IMREAD_COLOR) if p_ref_img else None
         if bgr_ref is not None:
-            det_ref = face_reshape.detect_dense_landmarks_with_crop(bgr_ref)
-            if det_ref is not None and det_ref[4] == "MP478":
+            target_be = str(lm_info.get("backend", "MP478"))
+            det_ref = face_reshape.detect_dense_landmarks_with_crop(bgr_ref, preferred_backend=target_be)
+            if det_ref is not None and det_ref[4] == target_be:
                 bh_r, bw_r = bgr_ref.shape[:2]
                 sc_xy_r = np.array([float(img_w) / float(max(1, bw_r)), float(img_h) / float(max(1, bh_r))], dtype=np.float64)
                 obs_ref = det_ref[1][lm_info["mp_indices"]] * sc_xy_r
@@ -2463,8 +2481,9 @@ def _track_warp_segment(
             p_nxt_img = tracker.resolve_image_path_for_frame(img_plane, f_next)
             bgr_next = cv2.imread(p_nxt_img, cv2.IMREAD_COLOR) if p_nxt_img else None
             if bgr_next is not None:
-                det_next = face_reshape.detect_dense_landmarks_with_crop(bgr_next)
-                if det_next is not None and det_next[4] == "MP478":
+                target_be = str(lm_info.get("backend", "MP478"))
+                det_next = face_reshape.detect_dense_landmarks_with_crop(bgr_next, preferred_backend=target_be)
+                if det_next is not None and det_next[4] == target_be:
                     bh_n, bw_n = bgr_next.shape[:2]
                     sc_xy_n = np.array([float(img_w) / float(max(1, bw_n)), float(img_h) / float(max(1, bh_n))], dtype=np.float64)
                     obs_raw = det_next[1][lm_info["mp_indices"]] * sc_xy_n
@@ -2497,6 +2516,13 @@ def _track_warp_segment(
                         vy_l = np.clip(np.round(lm_obs_uv[:, 1]).astype(np.int32), 0, img_h - 1)
                         vis_lm = np.where(occ_next[vy_l, ux_l] > 0, 0.0, vis_lm)
                     lm_wt_step = lm_info["lm_w"] * vis_lm
+                    if target_be == "GLR729" and det_next[2] is not None:
+                        in_b_glr = (
+                            (lm_obs_uv[:, 0] >= 2.0) & (lm_obs_uv[:, 0] <= float(img_w) - 2.0)
+                            & (lm_obs_uv[:, 1] >= 2.0) & (lm_obs_uv[:, 1] <= float(img_h) - 2.0)
+                        )
+                        sig_n = np.asarray(det_next[2], dtype=np.float64)[lm_info["mp_indices"]] * float(max(sc_xy_n[0], sc_xy_n[1]))
+                        lm_wt_step = np.where(in_b_glr, lm_wt_step / (1.0 + (sig_n / 6.0) ** 2), 0.0)
 
         # ----- Layer 4: Sparse SPD Gauss-Newton + Anti-Fold Relax -----
         D_sol = _solve_sparse_warp_step(

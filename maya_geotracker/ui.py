@@ -1,13 +1,15 @@
 """PySide6 / PySide2 Tabbed UI Window for Maya GeoTracker v0.9 (Maya 2022 - 2026)."""
 
 import os
+import threading
+import webbrowser
 from typing import List, Optional
 
 try:
-    from PySide6 import QtCore, QtWidgets
+    from PySide6 import QtCore, QtGui, QtWidgets
     from shiboken6 import wrapInstance
 except ImportError:
-    from PySide2 import QtCore, QtWidgets
+    from PySide2 import QtCore, QtGui, QtWidgets
     from shiboken2 import wrapInstance
 
 import maya.cmds as cmds
@@ -30,6 +32,7 @@ from maya_geotracker import (
     face_reshape,
     mesh_warp,
     icons,
+    updater,
 )
 
 
@@ -104,8 +107,43 @@ def get_maya_main_window() -> Optional[QtWidgets.QWidget]:
     return None
 
 
+class _BadgeMenuBar(QtWidgets.QMenuBar):
+    """MenuBar that draws a crisp red unread notification dot on the Help menu."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._help_action: Optional[QtGui.QAction] = None
+        self._show_help_badge: bool = False
+
+    def set_help_action(self, action) -> None:
+        self._help_action = action
+
+    def set_help_badge(self, visible: bool) -> None:
+        if self._show_help_badge != bool(visible):
+            self._show_help_badge = bool(visible)
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self._show_help_badge or self._help_action is None:
+            return
+        rect = self.actionGeometry(self._help_action)
+        if rect.isNull():
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        cx = rect.right() - 5
+        cy = rect.top() + 6
+        painter.setPen(QtGui.QPen(QtGui.QColor("#2b2b2b"), 1.2))
+        painter.setBrush(QtGui.QColor("#ff3b30"))
+        painter.drawEllipse(QtCore.QPointF(cx, cy), 4.2, 4.2)
+        painter.end()
+
+
 class GeoTrackerWindow(QtWidgets.QDialog):
-    WINDOW_TITLE = "Maya GeoTracker v1.3.3"
+    WINDOW_TITLE = f"Maya GeoTracker v{updater.CURRENT_VERSION}"
+    _update_checked_sig = QtCore.Signal(dict)
+    _update_install_done_sig = QtCore.Signal(bool, str)
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
@@ -118,10 +156,15 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._scene_job_id: Optional[int] = None
         self._fps_job_id: Optional[int] = None
         self._mask_painter_dlg = None
+        self._export_dlg: Optional[QtWidgets.QDialog] = None
+        self._latest_update_info: Optional[dict] = None
+        self._update_checking: bool = False
         self._last_bs_ui_key = None
 
         self._build_ui()
         self._connect_signals()
+        self._update_checked_sig.connect(self._on_update_check_result)
+        self._update_install_done_sig.connect(self._on_update_install_done)
 
         self.state.add_listener(self._refresh_ui)
         if not self.state.pins and self.state.load_from_scene():
@@ -132,14 +175,37 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._install_script_jobs()
         self._refresh_ui()
 
+        # Silently check GitHub Releases for a newer version shortly after startup
+        QtCore.QTimer.singleShot(900, lambda: self._check_updates_async(manual=False))
+
     # ------------------------------------------------------------------
-    # UI Construction (Compact Top Bar + 4 Clean Tabs + Status Bar)
+    # UI Construction (Menu Bar + Compact Header + 5 Clean Tabs + Status Bar)
     # ------------------------------------------------------------------
 
     def _build_ui(self):
         root = QtWidgets.QVBoxLayout(self)
         root.setSpacing(6)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(8, 4, 8, 8)
+
+        # === Top Menu Bar (File -> Export Settings, Help -> Updates / About) ===
+        self.menu_bar = _BadgeMenuBar(self)
+        self.menu_bar.setStyleSheet(
+            "QMenuBar { background-color: #323232; border-bottom: 1px solid #484848; }"
+            "QMenuBar::item { padding: 3px 10px; background: transparent; }"
+            "QMenuBar::item:selected { background-color: #4b5563; border-radius: 2px; }"
+        )
+
+        file_menu = self.menu_bar.addMenu("File")
+        self.export_menu_act = file_menu.addAction(icons.get_icon("export"), "Export Settings...")
+        self.export_menu_act.setShortcut("Ctrl+E")
+
+        help_menu = self.menu_bar.addMenu("Help")
+        self.menu_bar.set_help_action(help_menu.menuAction())
+        self.check_update_act = help_menu.addAction("Check for Updates...")
+        self.open_github_act = help_menu.addAction("Open GitHub Repository")
+        help_menu.addSeparator()
+        self.about_act = help_menu.addAction("About Maya GeoTracker...")
+        root.setMenuBar(self.menu_bar)
 
         # === Persistent Top Header ===
         header_grp = QtWidgets.QGroupBox("Scene & Footage")
@@ -179,14 +245,16 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         # === Main Tab Widget ===
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setIconSize(QtCore.QSize(13, 13))
-        self.tabs.addTab(self._build_track_tab(), icons.get_icon("pin"), "1. Track")
-        self.tabs.addTab(self._build_masks_tab(), icons.get_icon("mask"), "2. Masks")
-        self.tabs.addTab(self._build_optics_tab(), icons.get_icon("optics"), "3. Optics")
-        self.tabs.addTab(self._build_facetrack_tab(), icons.get_icon("face"), "4. FaceTrack")
-        self.tabs.addTab(self._build_mesh_warp_tab(), icons.get_icon("mesh"), "5. Mesh Warp")
-        self.tabs.addTab(self._build_display_tab(), icons.get_icon("display"), "6. Display")
-        self.tabs.addTab(self._build_texture_export_tab(), icons.get_icon("export"), "7. Export")
+        self.tabs.setStyleSheet("QTabBar::tab { padding: 4px 7px; }")
+        self.tabs.addTab(self._build_track_tab(), icons.get_icon("pin"), "Track")
+        self.tabs.addTab(self._build_masks_tab(), icons.get_icon("mask"), "Masks")
+        self.tabs.addTab(self._build_optics_tab(), icons.get_icon("optics"), "Optics")
+        self.tabs.addTab(self._build_facetrack_tab(), icons.get_icon("face"), "FaceTrack")
+        self.tabs.addTab(self._build_mesh_warp_tab(), icons.get_icon("mesh"), "Mesh Warp")
         root.addWidget(self.tabs, 1)
+
+        # Build Export Settings dialog upfront so all widget attributes exist immediately
+        self._export_dlg = self._build_export_dialog()
 
         # === Persistent Progress & Status Bar ===
         self.track_progress = QtWidgets.QProgressBar()
@@ -260,21 +328,62 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         sg.addLayout(preset_btns, 2, 2)
         layout.addWidget(scene_grp)
 
-        # --- Pinning & Pose Solver ---
-        pin_grp = QtWidgets.QGroupBox("Interactive Pinning & Pose Solver")
+        # --- Display & Interactive Pinning ---
+        pin_grp = QtWidgets.QGroupBox("Display && Interactive Pinning")
         pl = QtWidgets.QVBoxLayout(pin_grp)
         pl.setSpacing(5)
 
-        self.toggle_tool_btn = QtWidgets.QPushButton("Activate Pin Tool")
+        disp_strip = QtWidgets.QFrame()
+        disp_strip.setObjectName("dispStrip")
+        disp_strip.setStyleSheet(
+            "QFrame#dispStrip { background-color: #364552; border: 1px dashed #2fd1e6; border-radius: 3px; }"
+        )
+        disp_row = QtWidgets.QHBoxLayout(disp_strip)
+        disp_row.setContentsMargins(6, 3, 6, 3)
+        disp_row.setSpacing(6)
+
+        self.hidden_line_cb = QtWidgets.QCheckBox("Hidden-Line")
+        self.hidden_line_cb.setChecked(False)
+        self.hidden_line_cb.setToolTip(
+            "Uses native Maya useBackground + Wireframe on Shaded so occluded edges behind\n"
+            "the nose, cheek, or lips are cleanly clipped while 100% of the footage stays visible."
+        )
+        self.cull_backface_cb = QtWidgets.QCheckBox("Front-Only")
+        self.cull_backface_cb.setChecked(True)
+        self.cull_backface_cb.setToolTip("Hide back-facing wireframe polygons (backfaceCulling = 3)")
+        self.wire_color_combo = QtWidgets.QComboBox()
+        self.wire_color_combo.addItems(list(display_utils.WIRE_COLOR_PRESETS.keys()))
+        self.wire_color_combo.setMinimumWidth(104)
+        self.wire_bright_val = QtWidgets.QLabel("40%")
+        self.wire_bright_val.setFixedWidth(28)
+        self.wire_bright_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.wire_bright_slider.setRange(10, 100)
+        self.wire_bright_slider.setValue(40)
+        self.wire_bright_slider.setMinimumWidth(60)
+        self.restore_disp_btn = QtWidgets.QPushButton("Restore")
+        self.restore_disp_btn.setToolTip("Restore original mesh material, backfaceCulling, color & viewport mode")
+        self.restore_disp_btn.setFixedWidth(56)
+
+        disp_row.addWidget(self.hidden_line_cb)
+        disp_row.addWidget(self.cull_backface_cb)
+        disp_row.addWidget(self.wire_color_combo, 1)
+        disp_row.addWidget(self.wire_bright_val)
+        disp_row.addWidget(self.wire_bright_slider, 1)
+        disp_row.addWidget(self.restore_disp_btn)
+        pl.addWidget(disp_strip)
+
+        self.toggle_tool_btn = QtWidgets.QPushButton(
+            "Activate Pin Tool   (LMB: Pin  |  Shift+LMB: Del  |  Alt+Drag: Cam)"
+        )
         self.toggle_tool_btn.setIcon(icons.get_icon("pin"))
         self.toggle_tool_btn.setCheckable(True)
-        self.toggle_tool_btn.setMinimumHeight(30)
+        self.toggle_tool_btn.setMinimumHeight(32)
+        self.toggle_tool_btn.setStyleSheet(
+            "QPushButton { background-color: #245e78; color: #ffffff; font-weight: bold; border: 1px solid #3c8db3; border-radius: 3px; }"
+            "QPushButton:hover { background-color: #2d7494; }"
+            "QPushButton:pressed { background-color: #1b485c; }"
+        )
         pl.addWidget(self.toggle_tool_btn)
-
-        hint = QtWidgets.QLabel("LMB on Mesh: Place & Drag Pin  |  Shift+LMB: Delete  |  Alt+Drag: Camera")
-        hint.setStyleSheet("color: #aaaaaa; font-size: 11px;")
-        hint.setAlignment(QtCore.Qt.AlignCenter)
-        pl.addWidget(hint)
 
         cb_row = QtWidgets.QHBoxLayout()
         self.auto_solve_cb = QtWidgets.QCheckBox("Auto-Solve")
@@ -366,6 +475,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         tl.setSpacing(5)
 
         range_row = QtWidgets.QHBoxLayout()
+        range_row.setSpacing(5)
         range_row.addWidget(QtWidgets.QLabel("Start:"))
         self.start_frame_spin = QtWidgets.QSpinBox()
         self.start_frame_spin.setRange(-100000, 100000)
@@ -376,6 +486,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         range_row.addWidget(self.end_frame_spin)
         self.sync_range_btn = QtWidgets.QPushButton("From Timeline")
         range_row.addWidget(self.sync_range_btn)
+        range_row.addWidget(QtWidgets.QLabel("Res:"))
+        self.track_res_combo = QtWidgets.QComboBox()
+        for label, max_dim in TRACK_RES_OPTIONS:
+            self.track_res_combo.addItem(label, max_dim)
+        self.track_res_combo.setToolTip(
+            "Proxy resolution for Optical Flow tracking (4K shots run 4x faster at Auto 1080p with identical Maya camera space)"
+        )
+        range_row.addWidget(self.track_res_combo, 1)
         tl.addLayout(range_row)
 
         engine_row = QtWidgets.QHBoxLayout()
@@ -392,23 +510,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             "- Optical Flow (Fast LK): Classic fast corner tracker."
         )
         engine_row.addWidget(self.track_engine_combo, 1)
-        tl.addLayout(engine_row)
-
-        res_row = QtWidgets.QHBoxLayout()
-        res_row.setSpacing(5)
-        res_row.addWidget(QtWidgets.QLabel("Track Res:"))
-        self.track_res_combo = QtWidgets.QComboBox()
-        for label, max_dim in TRACK_RES_OPTIONS:
-            self.track_res_combo.addItem(label, max_dim)
-        self.track_res_combo.setToolTip(
-            "Proxy resolution for Optical Flow tracking (4K shots run 4x faster at Auto 1080p with identical Maya camera space)"
-        )
-        res_row.addWidget(self.track_res_combo, 1)
-        tl.addLayout(res_row)
-
-        enh_row = QtWidgets.QHBoxLayout()
-        enh_row.setSpacing(5)
-        enh_row.addWidget(QtWidgets.QLabel("Enhance:"))
+        engine_row.addWidget(QtWidgets.QLabel("Enhance:"))
         self.plate_enhance_combo = QtWidgets.QComboBox()
         for label, key in PLATE_ENHANCE_OPTIONS:
             self.plate_enhance_combo.addItem(label, key)
@@ -418,8 +520,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             "- Skin Detail: Blue/Green channel mix + denoise + local micro-contrast for smooth skin.\n"
             "- Flat Log / Low-Light: Percentile stretch + strong CLAHE."
         )
-        enh_row.addWidget(self.plate_enhance_combo, 1)
-        tl.addLayout(enh_row)
+        engine_row.addWidget(self.plate_enhance_combo, 1)
+        tl.addLayout(engine_row)
 
         analyze_row = QtWidgets.QHBoxLayout()
         analyze_row.setSpacing(5)
@@ -440,10 +542,6 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         analyze_row.addWidget(self.clear_cache_btn)
         analyze_row.addWidget(self.cache_lbl)
         tl.addLayout(analyze_row)
-
-        cache_hint = QtWidgets.QLabel("Optional: Pre-cache once for faster Track/Refine on 2K/4K shots (click Clear to free RAM).")
-        cache_hint.setStyleSheet("color: #999999; font-size: 10px;")
-        tl.addWidget(cache_hint)
 
         transport_row = QtWidgets.QHBoxLayout()
         track_btn_style = (
@@ -995,7 +1093,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         layout.addWidget(reg_grp)
 
         # --- Group 2: Non-Rigid Surface Warp Solver ---
-        sol_grp = QtWidgets.QGroupBox("2. Surface Mesh Warp Tracker (Zero-Slip DIS + Anchor + MP478)")
+        sol_grp = QtWidgets.QGroupBox("2. Surface Mesh Warp Tracker (Zero-Slip DIS + Anchor + MP478/GLR729)")
         sl = QtWidgets.QVBoxLayout(sol_grp)
         sl.setSpacing(6)
 
@@ -1025,10 +1123,10 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.mw_ref_anchor_cb.setToolTip(
             "Direct LK + NCC anchor from Reference Frame prevents long-shot accumulation drift"
         )
-        self.mw_lock_lm_cb = QtWidgets.QCheckBox("MP478 Lock")
+        self.mw_lock_lm_cb = QtWidgets.QCheckBox("Landmark Lock (MP478/GLR)")
         self.mw_lock_lm_cb.setChecked(bool(getattr(self.state, "mesh_warp_lock_landmarks", True)))
         self.mw_lock_lm_cb.setToolTip(
-            "Add exact MediaPipe 478 barycentric landmark constraints on ICT-FaceKit meshes"
+            "Add exact MediaPipe 478 (ICT-FaceKit) or Google GLR-Small 729 (GNM Head) landmark constraints"
         )
         flags_row.addWidget(self.mw_photo_cb)
         flags_row.addWidget(self.mw_ref_anchor_cb)
@@ -1155,56 +1253,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         layout.addStretch()
         return tab
 
-    def _build_display_tab(self) -> QtWidgets.QWidget:
-        tab = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(tab)
+    def _build_export_dialog(self) -> QtWidgets.QDialog:
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(f"Export Settings — {self.WINDOW_TITLE}")
+        dlg.setMinimumWidth(480)
+        dlg.setWindowFlags(dlg.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
+        layout = QtWidgets.QVBoxLayout(dlg)
         layout.setSpacing(10)
-        layout.setContentsMargins(8, 10, 8, 10)
-
-        disp_grp = QtWidgets.QGroupBox("Viewport Wireframe Display (Mode 4 / Tracking View)")
-        dl = QtWidgets.QGridLayout(disp_grp)
-        dl.setSpacing(8)
-
-        disp_desc = QtWidgets.QLabel(
-            "Press '4' (Wireframe) in Maya Viewport, then use these controls to hide back-facing "
-            "edges and dim the front wireframe so your footage stays easy to read."
-        )
-        disp_desc.setWordWrap(True)
-        disp_desc.setStyleSheet("color: #aaaaaa; font-size: 11px;")
-        dl.addWidget(disp_desc, 0, 0, 1, 3)
-
-        self.cull_backface_cb = QtWidgets.QCheckBox("Hide Backface Wireframe (Front-Only)")
-        self.cull_backface_cb.setChecked(True)
-        self.wire_color_combo = QtWidgets.QComboBox()
-        self.wire_color_combo.addItems(list(display_utils.WIRE_COLOR_PRESETS.keys()))
-        dl.addWidget(self.cull_backface_cb, 1, 0, 1, 2)
-        dl.addWidget(self.wire_color_combo, 1, 2)
-
-        dl.addWidget(QtWidgets.QLabel("Wire Dim / Brightness:"), 2, 0)
-        self.wire_bright_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.wire_bright_slider.setRange(10, 100)
-        self.wire_bright_slider.setValue(40)
-        self.wire_bright_val = QtWidgets.QLabel("40%")
-        self.wire_bright_val.setFixedWidth(36)
-        dl.addWidget(self.wire_bright_slider, 2, 1)
-        dl.addWidget(self.wire_bright_val, 2, 2)
-
-        disp_btn_row = QtWidgets.QHBoxLayout()
-        self.apply_disp_btn = QtWidgets.QPushButton("Apply Clean Wire")
-        self.restore_disp_btn = QtWidgets.QPushButton("Restore Original Display")
-        disp_btn_row.addWidget(self.apply_disp_btn)
-        disp_btn_row.addWidget(self.restore_disp_btn)
-        dl.addLayout(disp_btn_row, 3, 0, 1, 3)
-
-        layout.addWidget(disp_grp)
-        layout.addStretch()
-        return tab
-
-    def _build_texture_export_tab(self) -> QtWidgets.QWidget:
-        tab = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(tab)
-        layout.setSpacing(10)
-        layout.setContentsMargins(8, 10, 8, 10)
+        layout.setContentsMargins(10, 10, 10, 10)
 
         # --- 1. Texture Builder (KeenTools TextureBuilder style) ---
         tex_grp = QtWidgets.QGroupBox("1. Texture Builder (Project Footage onto Mesh UVs)")
@@ -1297,14 +1353,167 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         ll.addLayout(loc_row)
         layout.addWidget(loc_grp)
 
-        layout.addStretch()
-        return tab
+        close_row = QtWidgets.QHBoxLayout()
+        close_row.addStretch()
+        close_btn = QtWidgets.QPushButton("Close")
+        close_btn.setFixedWidth(84)
+        close_btn.clicked.connect(dlg.hide)
+        close_row.addWidget(close_btn)
+        layout.addLayout(close_row)
+        return dlg
+
+    # ------------------------------------------------------------------
+    # Menu Bar Handlers (Export Settings, GitHub Auto-Update, About)
+    # ------------------------------------------------------------------
+
+    def _on_open_export_dialog(self):
+        if self._export_dlg is None:
+            self._export_dlg = self._build_export_dialog()
+        self._refresh_ui()
+        self._export_dlg.show()
+        self._export_dlg.raise_()
+        self._export_dlg.activateWindow()
+
+    def _check_updates_async(self, manual: bool = False):
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if manual:
+            self.status_label.setText("Checking GitHub for updates...")
+
+        def _worker():
+            info = updater.check_for_update()
+            info["_manual"] = manual
+            self._update_checked_sig.emit(info)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_result(self, info: dict):
+        self._update_checking = False
+        manual = bool(info.get("_manual", False))
+        self._latest_update_info = info
+
+        if info.get("ok") and info.get("has_update"):
+            self.menu_bar.set_help_badge(True)
+            tag = info.get("tag_name", "")
+            self.check_update_act.setText(f"● Update Available ({tag}) — Install...")
+            self.status_label.setText(f"Update available: {tag} (click Help -> Check for Updates).")
+            if manual:
+                self._show_update_dialog(info)
+        else:
+            self.menu_bar.set_help_badge(False)
+            self.check_update_act.setText("Check for Updates...")
+            if manual:
+                if not info.get("ok"):
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "Check for Updates",
+                        f"Could not check GitHub for updates.\n\n{info.get('error', 'Unknown error')}",
+                    )
+                else:
+                    QtWidgets.QMessageBox.information(
+                        self,
+                        "Up to Date",
+                        f"You are running the latest version: v{updater.CURRENT_VERSION}.",
+                    )
+
+    def _show_update_dialog(self, info: dict):
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Maya GeoTracker — Update Available")
+        dlg.setMinimumWidth(460)
+        dlg.setWindowFlags(dlg.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lay.setSpacing(8)
+
+        hdr = QtWidgets.QLabel(
+            f"<b>New version available: {info.get('tag_name')}</b> "
+            f"(Current: v{updater.CURRENT_VERSION})"
+        )
+        hdr.setStyleSheet("font-size: 13px; color: #7fd4ff;")
+        lay.addWidget(hdr)
+
+        notes = QtWidgets.QTextEdit()
+        notes.setReadOnly(True)
+        notes.setMaximumHeight(200)
+        notes.setPlainText(info.get("release_notes") or "No release notes provided.")
+        lay.addWidget(notes)
+
+        self._upd_status_lbl = QtWidgets.QLabel("Your vendor/ dependencies and assets/custom/ will be preserved.")
+        self._upd_status_lbl.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        self._upd_status_lbl.setWordWrap(True)
+        lay.addWidget(self._upd_status_lbl)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        open_btn = QtWidgets.QPushButton("Open Release Page")
+        open_btn.clicked.connect(lambda: webbrowser.open(info.get("html_url") or f"{updater.REPO_URL}/releases"))
+        install_btn = QtWidgets.QPushButton("Download && Auto-Install Update")
+        install_btn.setStyleSheet("background-color: #2d5a3c; color: white; font-weight: bold;")
+        close_btn = QtWidgets.QPushButton("Later")
+        close_btn.clicked.connect(dlg.close)
+        self._active_install_btn = install_btn
+
+        def _do_install():
+            install_btn.setEnabled(False)
+            install_btn.setText("Downloading & Installing...")
+            self._upd_status_lbl.setText("Downloading & installing update from GitHub...")
+            zip_url = str(info.get("zip_url") or "")
+
+            def _worker():
+                ok, msg = updater.download_and_install_update(zip_url)
+                self._update_install_done_sig.emit(ok, msg)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        install_btn.clicked.connect(_do_install)
+        btn_row.addWidget(open_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        btn_row.addWidget(install_btn)
+        lay.addLayout(btn_row)
+        self._active_update_dlg = dlg
+        dlg.exec() if hasattr(dlg, "exec") else dlg.exec_()
+
+    def _on_update_install_done(self, ok: bool, msg: str):
+        dlg = getattr(self, "_active_update_dlg", None)
+        btn = getattr(self, "_active_install_btn", None)
+        if ok:
+            self.menu_bar.set_help_badge(False)
+            QtWidgets.QMessageBox.information(dlg or self, "Update Installed", msg)
+            if dlg is not None:
+                dlg.close()
+        else:
+            if btn is not None:
+                btn.setEnabled(True)
+                btn.setText("Download && Auto-Install Update")
+            if getattr(self, "_upd_status_lbl", None) is not None:
+                self._upd_status_lbl.setText(msg)
+            QtWidgets.QMessageBox.warning(dlg or self, "Update Failed", msg)
+
+    def _on_show_about(self):
+        html = (
+            f"<h3>Maya GeoTracker v{updater.CURRENT_VERSION}</h3>"
+            "<p>Open-source 3D Object, Camera &amp; Face Tracking toolkit for Autodesk Maya.</p>"
+            "<p><b>Author:</b> Stormvn (with AI assistance)</p>"
+            '<p><b>Donate / Support:</b> <a href="mailto:Stormvn.tqd@gmail.com" style="color:#58b8ff;">Stormvn.tqd@gmail.com</a></p>'
+            f'<p><b>GitHub:</b> <a href="{updater.REPO_URL}" style="color:#58b8ff;">{updater.REPO_URL}</a></p>'
+        )
+        msg = QtWidgets.QMessageBox(self)
+        msg.setWindowTitle("About Maya GeoTracker")
+        msg.setTextFormat(QtCore.Qt.RichText)
+        msg.setText(html)
+        msg.setStandardButtons(QtWidgets.QMessageBox.Ok)
+        msg.exec() if hasattr(msg, "exec") else msg.exec_()
 
     # ------------------------------------------------------------------
     # Signals & Event Wiring
     # ------------------------------------------------------------------
 
     def _connect_signals(self):
+        self.export_menu_act.triggered.connect(self._on_open_export_dialog)
+        self.check_update_act.triggered.connect(lambda: self._check_updates_async(manual=True))
+        self.open_github_act.triggered.connect(lambda: webbrowser.open(updater.REPO_URL))
+        self.about_act.triggered.connect(self._on_show_about)
+
         self.fps_combo.currentIndexChanged.connect(self._on_fps_changed)
         self.sync_gate_btn.clicked.connect(self._on_sync_gate)
         self.mode_obj_rb.toggled.connect(self._on_track_mode_changed)
@@ -1319,9 +1528,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.cam_combo.currentTextChanged.connect(self._on_camera_changed)
 
         self.cull_backface_cb.toggled.connect(self._on_display_changed)
+        self.hidden_line_cb.toggled.connect(self._on_display_changed)
         self.wire_color_combo.currentTextChanged.connect(self._on_display_changed)
         self.wire_bright_slider.valueChanged.connect(self._on_wire_bright_changed)
-        self.apply_disp_btn.clicked.connect(self._on_display_changed)
         self.restore_disp_btn.clicked.connect(self._on_restore_display)
 
         self.toggle_tool_btn.clicked.connect(self._on_toggle_tool)
@@ -1883,22 +2092,29 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         preset_name = self.wire_color_combo.currentText()
         rgb = display_utils.WIRE_COLOR_PRESETS.get(preset_name, (0.25, 0.85, 0.95))
         brightness = self.wire_bright_slider.value() / 100.0
+        hidden_line = self.hidden_line_cb.isChecked()
         ok = display_utils.apply_tracking_display(
             mesh,
             cull_backfaces=self.cull_backface_cb.isChecked(),
             color_rgb=rgb,
             brightness=brightness,
+            hidden_line=hidden_line,
+            camera_transform=self.state.camera_transform,
         )
         if ok:
+            mode_tag = "Hidden-Line" if hidden_line else "front-only"
             self.state.last_status = (
-                f"Applied front-only wireframe ({preset_name}, {self.wire_bright_slider.value()}%)."
+                f"Applied {mode_tag} wireframe ({preset_name}, {self.wire_bright_slider.value()}%)."
             )
             self.status_label.setText(self.state.last_status)
             self._refresh_viewport()
 
     def _on_restore_display(self):
         mesh = self.state.mesh_transform
-        if mesh and display_utils.restore_original_display(mesh):
+        if mesh and display_utils.restore_original_display(mesh, camera_transform=self.state.camera_transform):
+            self.hidden_line_cb.blockSignals(True)
+            self.hidden_line_cb.setChecked(False)
+            self.hidden_line_cb.blockSignals(False)
             self.state.last_status = f"Restored original wireframe display for {mesh}."
             self.state.notify()
             self._refresh_viewport()
@@ -2995,7 +3211,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         has_local = bool(getattr(self.state, "local_reshape_handles", []))
         sym_tag = " (Sym)" if getattr(self.state, "reshape_lock_symmetry", True) else ""
         if not can_rs:
-            self.reshape_status_lbl.setText("N/A (Use VFX Head/Mask)")
+            self.reshape_status_lbl.setText("N/A (Use Head/GNM/Mask)")
         elif self.state.identity_coeffs and has_local:
             self.reshape_status_lbl.setText(f"PCA + Elastic{sym_tag}")
         elif self.state.identity_coeffs:
@@ -3091,11 +3307,18 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         if self.state.tool_active:
             self.toggle_tool_btn.setText("Pin Tool ACTIVE (Click to Exit)")
             self.toggle_tool_btn.setStyleSheet(
-                "background-color: #2e7d32; color: white; font-weight: bold;"
+                "QPushButton { background-color: #2e7d32; color: #ffffff; font-weight: bold; border: 1px solid #4caf50; border-radius: 3px; }"
+                "QPushButton:hover { background-color: #388e3c; }"
             )
         else:
-            self.toggle_tool_btn.setText("Activate Pin Tool")
-            self.toggle_tool_btn.setStyleSheet("")
+            self.toggle_tool_btn.setText(
+                "Activate Pin Tool   (LMB: Pin  |  Shift+LMB: Del  |  Alt+Drag: Cam)"
+            )
+            self.toggle_tool_btn.setStyleSheet(
+                "QPushButton { background-color: #245e78; color: #ffffff; font-weight: bold; border: 1px solid #3c8db3; border-radius: 3px; }"
+                "QPushButton:hover { background-color: #2d7494; }"
+                "QPushButton:pressed { background-color: #1b485c; }"
+            )
         self.toggle_tool_btn.blockSignals(False)
 
         pins = self.state.pins

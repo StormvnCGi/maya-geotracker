@@ -1,4 +1,27 @@
-### What's New in v1.3.3 (Native Sculpt Brushes for Warp Keyframes)
+### What's New in v1.4.0 (Google GNM Suite, Hidden-Line Display, Streamlined 5-Tab UI & Auto-Updater)
+
+- **Google GNM v4 Parametric Head Suite + `GLR-Small 729` Landmarks (Apache 2.0):**
+  - Added 3 new quad mesh presets running alongside `Head (VFX Clean)` (ICT-FaceKit):
+    - **`Head (Google GNM)`:** Full `17,821`-vert / `17,662`-quad head with neck, eyeballs, teeth/gums, tongue, `113` head identity PCA modes, and `68` OpenXR FACS blendshapes.
+    - **`Head Clean (Google GNM)`:** Exterior `11,460`-vert / `11,314`-quad shell with **no eyeballs, sockets, mouth cavity, teeth, gums, or tongue**, plus **`63` OpenXR facial BlendShapes**.
+    - **`Face Mask (Google GNM)`:** Lightweight front-only `4,592`-vert / `4,430`-quad shell (nearly **4× lighter**) with full UVs, symmetry, **`Auto Face`**, **`Auto-Reshape GLR-729`**, **`63` OpenXR BlendShapes**, and **`Mesh Warp`**.
+  - Integrated **`GLR-Small` 729-landmark detector** (`assets/gnm/glr_head_small.tflite`) powered by **`ai-edge-litert`** in `vendor/` (added to `drag_drop_install.py`).
+  - Filtered dense mapping strictly to **383 outer skin landmarks inside `hockey_mask`**, upgraded `Auto Face` on GNM to 383-pt Iterative+LM PnP, added Pass-1 occlusion gating & out-of-frame masking, `hockey_mask` Y-span (`~17.8 cm`) RBF scaling, IOD-proportional Face Mask presets, and subset-aware `geoTrackSourceVertMap` remapping.
+- **KeenTools-Style `Hidden-Line` Wireframe Display (`display_utils.py`):**
+  - Uses native Maya **`useBackground`** + `Wireframe on Shaded` so occluded edges behind the nose, cheeks, and lips are cleanly clipped while **100% of the footage stays visible**.
+  - Automatically backs up and restores original material & viewport mode without overwriting manually assigned shaders.
+- **Streamlined 5-Tab UI, Menu Bar & Export Dialog (`ui.py`):**
+  - Reduced from **7 tabs → 5 clean tabs** (`Track`, `Masks`, `Optics`, `FaceTrack`, `Mesh Warp`) so everything fits comfortably on one row without scroll arrows.
+  - Merged **Display** controls into a single compact bar directly above a sharper, higher-contrast **`Activate Pin Tool`** button (`#245e78` inactive / `#2e7d32` active).
+  - Compacted `Auto-Track & Refine` rows (`Start / End / From Timeline / Res` and `Engine / Enhance`).
+  - Added top menu bar **`File` | `Help`**:
+    - **`File → Export Settings...` (`Ctrl+E`):** Dedicated dialog containing Texture Builder, `.abc / .fbx / .chan / AE .ma`, AE World Scale, and 3D Attach Locators.
+    - **`Help → Check for Updates...`:** Silently checks GitHub Releases on startup, displays a **red unread notification dot** on `Help` when a newer version is available, and provides 1-click **Download & Auto-Install Update** (preserving `vendor/` and `assets/custom/`).
+    - **`Help → About Maya GeoTracker...`:** Credits **Stormvn (with AI assistance)** and links to the GitHub repository.
+- **Custom Studio Shelf Icon (`assets/geotracker_icon.png`):**
+  - Added a crisp `256×256` vector shelf icon (3D face wireframe + emerald tracking pins + viewfinder brackets), wired into `drag_drop_install.py`.
+
+### Previous v1.3.3 Highlights (Native Sculpt Brushes for Warp Keyframes)
 - **Sculpt Brush Toolbar (`5. Mesh Warp` → `3. Warp Keyframes & AdjustTrack`):** Added **`Grab Brush`**, **`Smooth Brush`**, **`Relax Brush`**, and **`Exit Brush`** wired to Maya's native `sculptMeshCacheCtx` (`mirror=0`, screen-space sizing) — fluidly drag mouth corners, cheeks, eyelids, or relax crinkles directly with a brush (`B+Drag` resize, `M+Drag` strength, `Shift+Drag` smooth), then click **`Mark Warp Key`**.
 - **Clean `polyTweak` Handling (`_zero_mesh_tweaks`):** Automatically zeroes and cleans up `polyTweak` nodes created by Maya's sculpt brushes alongside `.pnts[*]` and `tweak` deformers before capturing exact `AdjustTrack` deltas.
 

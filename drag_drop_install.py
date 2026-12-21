@@ -45,6 +45,7 @@ def _ensure_dependencies() -> bool:
         ("scipy", "scipy<1.15"),
         ("onnxruntime", "onnxruntime<1.21"),
         ("flatbuffers", "flatbuffers"),
+        ("ai_edge_litert", "ai-edge-litert"),
     ]
     missing_pkgs = [pip_spec for mod_name, pip_spec in required if importlib.util.find_spec(mod_name) is None]
     if not missing_pkgs:
@@ -130,12 +131,14 @@ def _create_shelf_button() -> None:
             if cmds.shelfButton(btn, query=True, exists=True):
                 if cmds.shelfButton(btn, query=True, label=True) == "GeoTracker":
                     cmds.deleteUI(btn)
+        icon_path = os.path.join(TOOL_ROOT, "assets", "geotracker_icon.png").replace("\\", "/")
+        has_icon = os.path.isfile(icon_path)
         cmds.shelfButton(
             parent=active_shelf,
             label="GeoTracker",
-            imageOverlayLabel="GeoTrk",
+            imageOverlayLabel="" if has_icon else "GeoTrk",
             annotation="Launch Maya GeoTracker",
-            image="camera.svg",
+            image=icon_path if has_icon else "camera.svg",
             command=shelf_cmd,
             sourceType="python",
         )
