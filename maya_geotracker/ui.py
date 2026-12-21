@@ -7,10 +7,10 @@ from typing import List, Optional
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
-    from shiboken6 import wrapInstance
+    from shiboken6 import wrapInstance, isValid as _qt_is_valid
 except ImportError:
     from PySide2 import QtCore, QtGui, QtWidgets
-    from shiboken2 import wrapInstance
+    from shiboken2 import wrapInstance, isValid as _qt_is_valid
 
 import maya.cmds as cmds
 import maya.OpenMayaUI as omui
@@ -147,6 +147,7 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent or get_maya_main_window())
+        self.setObjectName("mayaGeoTrackerMainWindow")
         self.setWindowTitle(self.WINDOW_TITLE)
         self.setMinimumWidth(560)
         self.setWindowFlags(self.windowFlags() ^ QtCore.Qt.WindowContextHelpButtonHint)
@@ -160,6 +161,8 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self._latest_update_info: Optional[dict] = None
         self._update_checking: bool = False
         self._last_bs_ui_key = None
+        self._gate_cache_cam = ""
+        self._gate_cache_result = (True, "Gate OK")
 
         self._build_ui()
         self._connect_signals()
@@ -1367,8 +1370,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
     # ------------------------------------------------------------------
 
     def _on_open_export_dialog(self):
-        if self._export_dlg is None:
+        if self._export_dlg is None or not _qt_is_valid(self._export_dlg):
             self._export_dlg = self._build_export_dialog()
+            self._connect_export_signals()
         self._refresh_ui()
         self._export_dlg.show()
         self._export_dlg.raise_()
@@ -1642,6 +1646,9 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.smooth_btn.clicked.connect(self._on_smooth_track)
         self.worst_frame_btn.clicked.connect(self._on_jump_worst_frame)
 
+        self._connect_export_signals()
+
+    def _connect_export_signals(self):
         self.bake_tex_btn.clicked.connect(self._on_bake_texture)
         self.exp_abc_btn.clicked.connect(self._on_export_alembic)
         self.exp_fbx_btn.clicked.connect(self._on_export_fbx)
@@ -1713,9 +1720,14 @@ class GeoTrackerWindow(QtWidgets.QDialog):
         self.state.notify()
         self._refresh_viewport()
 
-    def _update_gate_indicator(self):
+    def _update_gate_indicator(self, force: bool = False):
         cam = self.state.camera_transform
-        ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=False)
+        if not force and cam == getattr(self, "_gate_cache_cam", None):
+            ok, msg = self._gate_cache_result
+        else:
+            ok, msg = camera_utils.check_or_sync_camera_gate(cam, apply_sync=False)
+            self._gate_cache_cam = cam
+            self._gate_cache_result = (ok, msg)
         if not ok:
             self.sync_gate_btn.setText("Sync Gate!")
             self.sync_gate_btn.setToolTip(msg + " — Click to match Camera Film Gate & Resolution.")
@@ -3229,6 +3241,23 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             pass
 
     def _refresh_ui(self):
+        if not _qt_is_valid(self):
+            try:
+                self.state.remove_listener(self._refresh_ui)
+            except Exception:
+                pass
+            return
+        # Fast path while actively dragging a pin: skip heavy widget rebuilds so dragging stays silky smooth
+        if self.state.active_pin_id is not None:
+            pins = self.state.pins
+            cur_f = self.state.current_frame()
+            is_pinned_f = self.state.is_frame_pinned(cur_f)
+            if pins and is_pinned_f:
+                self.error_label.setText(
+                    f"F{cur_f} [PINNED] | {len(pins)} pins | Err: {self.state.last_mean_error:.2f}px"
+                )
+            self.status_label.setText(self.state.last_status)
+            return
         self._select_fps_unit_in_combo(camera_utils.get_maya_fps_unit())
         self.mesh_edit.setText(self.state.mesh_transform)
 
@@ -3279,11 +3308,12 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             self.plate_enhance_combo.setCurrentIndex(enh_idx)
         self.plate_enhance_combo.blockSignals(False)
 
-        self.ae_scale_combo.blockSignals(True)
-        ae_idx = self.ae_scale_combo.findData(float(self.state.ae_export_scale))
-        if ae_idx >= 0:
-            self.ae_scale_combo.setCurrentIndex(ae_idx)
-        self.ae_scale_combo.blockSignals(False)
+        if hasattr(self, "ae_scale_combo") and _qt_is_valid(self.ae_scale_combo):
+            self.ae_scale_combo.blockSignals(True)
+            ae_idx = self.ae_scale_combo.findData(float(self.state.ae_export_scale))
+            if ae_idx >= 0:
+                self.ae_scale_combo.setCurrentIndex(ae_idx)
+            self.ae_scale_combo.blockSignals(False)
 
         self._refresh_blendshape_ui()
         self._refresh_mesh_warp_ui()
@@ -3304,6 +3334,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
         self.toggle_tool_btn.blockSignals(True)
         self.toggle_tool_btn.setChecked(self.state.tool_active)
+        if self._export_dlg is not None:
+            try:
+                self._export_dlg.close()
+                self._export_dlg.deleteLater()
+            except Exception:
+                pass
+            self._export_dlg = None
         if self.state.tool_active:
             self.toggle_tool_btn.setText("Pin Tool ACTIVE (Click to Exit)")
             self.toggle_tool_btn.setStyleSheet(
@@ -3417,6 +3454,13 @@ class GeoTrackerWindow(QtWidgets.QDialog):
             except Exception:
                 pass
             self._mask_painter_dlg = None
+        if self._export_dlg is not None:
+            try:
+                self._export_dlg.close()
+                self._export_dlg.deleteLater()
+            except Exception:
+                pass
+            self._export_dlg = None
         if self.state.tool_active:
             try:
                 cmds.setToolTo("selectSuperContext")
@@ -3427,12 +3471,24 @@ class GeoTrackerWindow(QtWidgets.QDialog):
 
 def show_window() -> GeoTrackerWindow:
     global _WINDOW_INSTANCE
-    if _WINDOW_INSTANCE is not None:
+    def _cleanup_window(w):
         try:
-            _WINDOW_INSTANCE.close()
-            _WINDOW_INSTANCE.deleteLater()
+            if hasattr(w, "state") and hasattr(w, "_refresh_ui"):
+                w.state.remove_listener(w._refresh_ui)
+            w.close()
+            w.deleteLater()
         except Exception:
             pass
+
+    # Close any existing GeoTrackerWindow (even across hot-reloads where _WINDOW_INSTANCE reset)
+    for w in list(QtWidgets.QApplication.topLevelWidgets()):
+        try:
+            if w.objectName() == "mayaGeoTrackerMainWindow":
+                _cleanup_window(w)
+        except Exception:
+            pass
+    if _WINDOW_INSTANCE is not None:
+        _cleanup_window(_WINDOW_INSTANCE)
     _WINDOW_INSTANCE = GeoTrackerWindow()
     _WINDOW_INSTANCE.show()
     return _WINDOW_INSTANCE
